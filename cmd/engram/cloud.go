@@ -312,12 +312,19 @@ func cmdCloudUpgradeDoctor(cfg store.Config) {
 		return
 	}
 	if legacyReport.BlockedCount > 0 {
-		first := legacyReport.Findings[0]
+		first := firstBlockedLegacyMutationFinding(legacyReport)
 		report = engramsync.UpgradeDiagnosisReport{
 			Status:  engramsync.UpgradeStatusBlocked,
 			Class:   engramsync.UpgradeReasonClassBlocked,
 			Code:    store.UpgradeReasonBlockedLegacyMutationManual,
 			Message: fmt.Sprintf("manual-action-required: %s (seq=%d entity=%s op=%s)", first.Message, first.Seq, first.Entity, first.Op),
+		}
+	} else if legacyReport.SessionDirectoryBackfillSkipped > 0 {
+		report = engramsync.UpgradeDiagnosisReport{
+			Status:  engramsync.UpgradeStatusBlocked,
+			Class:   engramsync.UpgradeReasonClassBlocked,
+			Code:    store.UpgradeReasonBlockedLegacyMutationManual,
+			Message: fmt.Sprintf("manual-action-required: project %q has %d session directory value(s) that cannot be deterministically inferred", project, legacyReport.SessionDirectoryBackfillSkipped),
 		}
 	} else if legacyReport.RepairableCount > 0 {
 		report = engramsync.UpgradeDiagnosisReport{
@@ -345,6 +352,15 @@ func cmdCloudUpgradeDoctor(cfg store.Config) {
 	fmt.Printf("class: %s\n", report.Class)
 	fmt.Printf("reason_code: %s\n", report.Code)
 	fmt.Printf("message: %s\n", report.Message)
+	if legacyReport.PendingProjectlessMutationCount > 0 {
+		fmt.Printf("pending_projectless_mutations: %d\n", legacyReport.PendingProjectlessMutationCount)
+	}
+	if legacyReport.SessionDirectoryBackfillPlanned > 0 {
+		fmt.Printf("session_directory_backfill_planned: %d\n", legacyReport.SessionDirectoryBackfillPlanned)
+	}
+	if legacyReport.SessionDirectoryBackfillSkipped > 0 {
+		fmt.Printf("session_directory_backfill_skipped: %d\n", legacyReport.SessionDirectoryBackfillSkipped)
+	}
 }
 
 func cloudUpgradePolicyDenied(s *store.Store, project string) (bool, error) {
@@ -406,6 +422,24 @@ func cmdCloudUpgradeRepair(cfg store.Config) {
 	fmt.Printf("reason_code: %s\n", report.ReasonCode)
 	fmt.Printf("message: %s\n", report.Message)
 	fmt.Printf("applied: %t\n", report.Applied)
+	if report.SessionDirectoryBackfillPlanned > 0 {
+		fmt.Printf("session_directory_backfill_planned: %d\n", report.SessionDirectoryBackfillPlanned)
+	}
+	if report.SessionDirectoryBackfillApplied > 0 {
+		fmt.Printf("session_directory_backfill_applied: %d\n", report.SessionDirectoryBackfillApplied)
+	}
+	if report.SessionDirectoryBackfillSkipped > 0 {
+		fmt.Printf("session_directory_backfill_skipped: %d\n", report.SessionDirectoryBackfillSkipped)
+	}
+	if report.LegacyMutationRepairableCount > 0 {
+		fmt.Printf("legacy_mutation_repairable_count: %d\n", report.LegacyMutationRepairableCount)
+	}
+	if report.LegacyMutationBlockedCount > 0 {
+		fmt.Printf("legacy_mutation_blocked_count: %d\n", report.LegacyMutationBlockedCount)
+	}
+	if report.PendingProjectlessMutationCount > 0 {
+		fmt.Printf("pending_projectless_mutations: %d\n", report.PendingProjectlessMutationCount)
+	}
 }
 
 func cmdCloudUpgradeBootstrap(cfg store.Config) {
@@ -447,13 +481,8 @@ func cmdCloudUpgradeBootstrap(cfg store.Config) {
 		fatal(fmt.Errorf("cloud upgrade bootstrap legacy mutation diagnosis: %w", err))
 		return
 	}
-	if legacyReport.BlockedCount > 0 {
-		first := legacyReport.Findings[0]
-		fatal(fmt.Errorf("legacy mutation payloads require manual action before bootstrap (seq=%d entity=%s op=%s): %s", first.Seq, first.Entity, first.Op, first.Message))
-		return
-	}
-	if legacyReport.RepairableCount > 0 {
-		fatal(fmt.Errorf("legacy mutation payloads require repair before bootstrap: run `engram cloud upgrade repair --project %s --apply`", project))
+	if err := legacyMutationBootstrapPreflightError(project, legacyReport); err != nil {
+		fatal(err)
 		return
 	}
 
@@ -466,6 +495,20 @@ func cmdCloudUpgradeBootstrap(cfg store.Config) {
 	fmt.Printf("stage: %s\n", result.Stage)
 	fmt.Printf("resumed: %t\n", result.Resumed)
 	fmt.Printf("noop: %t\n", result.NoOp)
+}
+
+func legacyMutationBootstrapPreflightError(project string, report store.CloudUpgradeLegacyMutationReport) error {
+	if report.BlockedCount > 0 {
+		first := firstBlockedLegacyMutationFinding(report)
+		return fmt.Errorf("legacy mutation payloads require manual action before bootstrap (seq=%d entity=%s op=%s): %s", first.Seq, first.Entity, first.Op, first.Message)
+	}
+	if report.SessionDirectoryBackfillSkipped > 0 {
+		return fmt.Errorf("legacy mutation payloads require manual action before bootstrap: project %q has %d session directory value(s) that cannot be deterministically inferred", project, report.SessionDirectoryBackfillSkipped)
+	}
+	if report.RepairableCount > 0 {
+		return fmt.Errorf("legacy mutation payloads require repair before bootstrap: run `engram cloud upgrade repair --project %s --apply`", project)
+	}
+	return nil
 }
 
 func captureUpgradeSnapshotBeforeBootstrap(s *store.Store, cfg store.Config, project string) error {

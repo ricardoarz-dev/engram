@@ -515,10 +515,20 @@ func preflightCloudSyncLegacyMutations(s *store.Store, project, targetKey string
 	if err != nil {
 		return fmt.Errorf("cloud sync legacy mutation preflight: %w", err)
 	}
-	if report.BlockedCount == 0 && report.RepairableCount == 0 {
+	reasonCode, message, blocked := cloudSyncLegacyMutationPreflightBlock(project, report)
+	if !blocked {
 		return nil
 	}
+	if mutateState {
+		_ = s.MarkSyncBlocked(targetKey, reasonCode, message)
+	}
+	return fmt.Errorf("cloud sync %s: %s", reasonCode, message)
+}
 
+func cloudSyncLegacyMutationPreflightBlock(project string, report store.CloudUpgradeLegacyMutationReport) (string, string, bool) {
+	if report.BlockedCount == 0 && report.RepairableCount == 0 && report.SessionDirectoryBackfillSkipped == 0 {
+		return "", "", false
+	}
 	reasonCode := store.UpgradeReasonRepairableLegacyMutationPayload
 	message := fmt.Sprintf(
 		"legacy mutation payloads require repair before cloud sync for project %q: run `engram cloud upgrade doctor --project %s` then `engram cloud upgrade repair --project %s --apply`",
@@ -531,11 +541,14 @@ func preflightCloudSyncLegacyMutations(s *store.Store, project, targetKey string
 			"legacy mutation payloads require manual action before cloud sync for project %q (seq=%d entity=%s op=%s): %s; inspect with `engram cloud upgrade doctor --project %s` and run `engram cloud upgrade repair --project %s --apply` for deterministic repairs",
 			project, first.Seq, first.Entity, first.Op, first.Message, project, project,
 		)
+	} else if report.SessionDirectoryBackfillSkipped > 0 {
+		reasonCode = store.UpgradeReasonBlockedLegacyMutationManual
+		message = fmt.Sprintf(
+			"legacy mutation payloads require manual action before cloud sync for project %q: %d session directory value(s) cannot be deterministically inferred; inspect with `engram cloud upgrade doctor --project %s`",
+			project, report.SessionDirectoryBackfillSkipped, project,
+		)
 	}
-	if mutateState {
-		_ = s.MarkSyncBlocked(targetKey, reasonCode, message)
-	}
-	return fmt.Errorf("cloud sync %s: %s", reasonCode, message)
+	return reasonCode, message, true
 }
 
 func firstBlockedLegacyMutationFinding(report store.CloudUpgradeLegacyMutationReport) store.CloudUpgradeLegacyMutationFinding {

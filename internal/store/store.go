@@ -325,11 +325,17 @@ type CloudUpgradeState struct {
 }
 
 type CloudUpgradeRepairReport struct {
-	Class         string `json:"class"`
-	ReasonCode    string `json:"reason_code"`
-	Message       string `json:"message"`
-	PlannedAction string `json:"planned_action,omitempty"`
-	Applied       bool   `json:"applied"`
+	Class                           string `json:"class"`
+	ReasonCode                      string `json:"reason_code"`
+	Message                         string `json:"message"`
+	PlannedAction                   string `json:"planned_action,omitempty"`
+	Applied                         bool   `json:"applied"`
+	SessionDirectoryBackfillPlanned int    `json:"session_directory_backfill_planned,omitempty"`
+	SessionDirectoryBackfillApplied int    `json:"session_directory_backfill_applied,omitempty"`
+	SessionDirectoryBackfillSkipped int    `json:"session_directory_backfill_skipped,omitempty"`
+	LegacyMutationRepairableCount   int    `json:"legacy_mutation_repairable_count,omitempty"`
+	LegacyMutationBlockedCount      int    `json:"legacy_mutation_blocked_count,omitempty"`
+	PendingProjectlessMutationCount int    `json:"pending_projectless_mutation_count,omitempty"`
 }
 
 type CloudUpgradeLegacyMutationFinding struct {
@@ -346,10 +352,20 @@ type CloudUpgradeLegacyMutationFinding struct {
 }
 
 type CloudUpgradeLegacyMutationReport struct {
-	Project         string                              `json:"project"`
-	RepairableCount int                                 `json:"repairable_count"`
-	BlockedCount    int                                 `json:"blocked_count"`
-	Findings        []CloudUpgradeLegacyMutationFinding `json:"findings,omitempty"`
+	Project                         string                              `json:"project"`
+	RepairableCount                 int                                 `json:"repairable_count"`
+	BlockedCount                    int                                 `json:"blocked_count"`
+	SessionDirectoryBackfillPlanned int                                 `json:"session_directory_backfill_planned,omitempty"`
+	SessionDirectoryBackfillSkipped int                                 `json:"session_directory_backfill_skipped,omitempty"`
+	PendingProjectlessMutationCount int                                 `json:"pending_projectless_mutation_count,omitempty"`
+	Findings                        []CloudUpgradeLegacyMutationFinding `json:"findings,omitempty"`
+	ProjectlessFindings             []CloudUpgradeLegacyMutationFinding `json:"projectless_findings,omitempty"`
+}
+
+type cloudUpgradeSessionDirectoryBackfillPlan struct {
+	Directory    string
+	PlannedCount int
+	SkippedCount int
 }
 
 const (
@@ -1254,74 +1270,81 @@ func (s *Store) RepairCloudUpgrade(project string, apply bool) (CloudUpgradeRepa
 		}, nil
 	}
 
-	legacyReport, err := s.DiagnoseCloudUpgradeLegacyMutations(project)
+	directoryPlan, err := s.planSessionDirectoryBackfill(project)
+	if err != nil {
+		return CloudUpgradeRepairReport{}, fmt.Errorf("plan session directory backfill: %w", err)
+	}
+
+	legacyReport, err := s.diagnoseCloudUpgradeLegacyMutations(project, directoryPlan)
 	if err != nil {
 		return CloudUpgradeRepairReport{}, fmt.Errorf("diagnose legacy cloud upgrade mutations: %w", err)
 	}
+	baseReport := CloudUpgradeRepairReport{
+		SessionDirectoryBackfillPlanned: directoryPlan.PlannedCount,
+		SessionDirectoryBackfillSkipped: directoryPlan.SkippedCount,
+		LegacyMutationRepairableCount:   legacyReport.RepairableCount,
+		LegacyMutationBlockedCount:      legacyReport.BlockedCount,
+		PendingProjectlessMutationCount: legacyReport.PendingProjectlessMutationCount,
+	}
 	// When both repairable and blocked mutations coexist we must not hold the
 	// entire repair pass hostage to the non-repairable entries. Apply the
-	// repairable subset first, then surface the residual blockers.
+	// repairable subset first, then surface the residual blockers. Do not apply
+	// session directory backfills until all legacy blockers are clear.
 	appliedRepairs := false
-	if apply && legacyReport.RepairableCount > 0 {
-		if err := s.applyCloudUpgradeLegacyMutationRepairs(project); err != nil {
+	if apply && legacyReport.BlockedCount > 0 && legacyReport.RepairableCount > 0 {
+		if err := s.applyCloudUpgradeRepairActions(project, cloudUpgradeSessionDirectoryBackfillPlan{}, true, false); err != nil {
 			return CloudUpgradeRepairReport{}, fmt.Errorf("apply cloud upgrade legacy mutation repairs: %w", err)
 		}
 		appliedRepairs = true
 	}
 
 	if legacyReport.BlockedCount > 0 {
-		// Scan for the first non-repairable finding so the operator sees the
-		// actual blocker. Findings[0] is ordered by seq and may be a repairable
-		// entry, which previously produced a misleading error message (#446).
-		var blocked CloudUpgradeLegacyMutationFinding
-		for _, f := range legacyReport.Findings {
-			if !f.Repairable {
-				blocked = f
-				break
-			}
-		}
-		var msg string
+		first := firstBlockedCloudUpgradeLegacyMutationFinding(legacyReport)
+		report := baseReport
+		report.Class = UpgradeRepairClassBlocked
+		report.ReasonCode = UpgradeReasonBlockedLegacyMutationManual
+		report.Applied = appliedRepairs
 		switch {
 		case appliedRepairs:
-			msg = fmt.Sprintf("applied %d repairable payload(s); %d remain blocked: manual-action-required: %s (seq=%d entity=%s entity_key=%q op=%s)",
-				legacyReport.RepairableCount, legacyReport.BlockedCount, blocked.Message, blocked.Seq, blocked.Entity, blocked.EntityKey, blocked.Op)
+			report.Message = fmt.Sprintf("applied %d repairable payload(s); %d remain blocked: manual-action-required: %s (seq=%d entity=%s entity_key=%q op=%s)",
+				legacyReport.RepairableCount, legacyReport.BlockedCount, first.Message, first.Seq, first.Entity, first.EntityKey, first.Op)
 		case legacyReport.RepairableCount > 0:
-			msg = fmt.Sprintf("%d repairable payload(s) would apply; %d would remain blocked: manual-action-required: %s (seq=%d entity=%s entity_key=%q op=%s)",
-				legacyReport.RepairableCount, legacyReport.BlockedCount, blocked.Message, blocked.Seq, blocked.Entity, blocked.EntityKey, blocked.Op)
+			report.Message = fmt.Sprintf("%d repairable payload(s) would apply; %d would remain blocked: manual-action-required: %s (seq=%d entity=%s entity_key=%q op=%s)",
+				legacyReport.RepairableCount, legacyReport.BlockedCount, first.Message, first.Seq, first.Entity, first.EntityKey, first.Op)
 		default:
-			msg = fmt.Sprintf("manual-action-required: %s (seq=%d entity=%s entity_key=%q op=%s)",
-				blocked.Message, blocked.Seq, blocked.Entity, blocked.EntityKey, blocked.Op)
+			report.Message = fmt.Sprintf("manual-action-required: %s (seq=%d entity=%s entity_key=%q op=%s)",
+				first.Message, first.Seq, first.Entity, first.EntityKey, first.Op)
 		}
-		return CloudUpgradeRepairReport{
-			Class:      UpgradeRepairClassBlocked,
-			ReasonCode: UpgradeReasonBlockedLegacyMutationManual,
-			Message:    msg,
-			Applied:    appliedRepairs,
-		}, nil
+		return report, nil
 	}
-
+	if directoryPlan.SkippedCount > 0 {
+		report := baseReport
+		report.Class = UpgradeRepairClassBlocked
+		report.ReasonCode = UpgradeReasonBlockedLegacyMutationManual
+		report.Message = fmt.Sprintf("manual-action-required: project %q has %d session directory value(s) that cannot be deterministically inferred", project, directoryPlan.SkippedCount)
+		return report, nil
+	}
 	if legacyReport.RepairableCount > 0 {
-		if !appliedRepairs {
-			return CloudUpgradeRepairReport{
-				Class:         UpgradeRepairClassRepairable,
-				ReasonCode:    UpgradeReasonRepairableLegacyMutationPayload,
-				Message:       fmt.Sprintf("project %q has %d repairable legacy mutation payload issue(s)", project, legacyReport.RepairableCount),
-				PlannedAction: "repair_legacy_mutation_payloads",
-				Applied:       false,
-			}, nil
+		report := baseReport
+		report.Class = UpgradeRepairClassRepairable
+		report.ReasonCode = UpgradeReasonRepairableLegacyMutationPayload
+		report.Message = fmt.Sprintf("project %q has %d repairable legacy mutation payload issue(s)", project, legacyReport.RepairableCount)
+		report.PlannedAction = "repair_legacy_mutation_payloads"
+		if !apply {
+			return report, nil
 		}
+		if err := s.applyCloudUpgradeRepairActions(project, directoryPlan, true, false); err != nil {
+			return CloudUpgradeRepairReport{}, fmt.Errorf("apply cloud upgrade legacy mutation repairs: %w", err)
+		}
+		report.Applied = true
+		report.SessionDirectoryBackfillApplied = directoryPlan.PlannedCount
+		report.Message = fmt.Sprintf("applied deterministic legacy mutation payload repairs for project %q", project)
 		_ = s.SaveCloudUpgradeState(CloudUpgradeState{
 			Project:     project,
 			Stage:       UpgradeStageRepairApplied,
 			RepairClass: UpgradeRepairClassRepairable,
 		})
-		return CloudUpgradeRepairReport{
-			Class:         UpgradeRepairClassRepairable,
-			ReasonCode:    UpgradeReasonRepairableLegacyMutationPayload,
-			Message:       fmt.Sprintf("applied deterministic legacy mutation payload repairs for project %q", project),
-			PlannedAction: "repair_legacy_mutation_payloads",
-			Applied:       true,
-		}, nil
+		return report, nil
 	}
 
 	requiresBackfill, err := s.projectSyncBackfillRequired(project)
@@ -1329,30 +1352,42 @@ func (s *Store) RepairCloudUpgrade(project string, apply bool) (CloudUpgradeRepa
 		return CloudUpgradeRepairReport{}, err
 	}
 	if !requiresBackfill {
-		return CloudUpgradeRepairReport{
-			Class:      UpgradeRepairClassReady,
-			ReasonCode: "upgrade_repair_noop",
-			Message:    fmt.Sprintf("project %q has no deterministic local repairs to apply", project),
-		}, nil
+		report := baseReport
+		report.Class = UpgradeRepairClassReady
+		report.ReasonCode = "upgrade_repair_noop"
+		report.Message = fmt.Sprintf("project %q has no deterministic local repairs to apply", project)
+		if directoryPlan.PlannedCount > 0 {
+			report.Class = UpgradeRepairClassRepairable
+			report.ReasonCode = "upgrade_repair_session_directory_backfill"
+			report.Message = fmt.Sprintf("project %q has %d session directory value(s) that can be backfilled", project, directoryPlan.PlannedCount)
+			report.PlannedAction = "backfill_session_directories"
+			if apply {
+				if err := s.applyCloudUpgradeRepairActions(project, directoryPlan, false, false); err != nil {
+					return CloudUpgradeRepairReport{}, fmt.Errorf("apply session directory backfill: %w", err)
+				}
+				report.Applied = true
+				report.SessionDirectoryBackfillApplied = directoryPlan.PlannedCount
+				report.Message = fmt.Sprintf("applied session directory backfill for project %q", project)
+				_ = s.SaveCloudUpgradeState(CloudUpgradeState{Project: project, Stage: UpgradeStageRepairApplied, RepairClass: UpgradeRepairClassRepairable})
+			}
+		}
+		return report, nil
 	}
 
-	report := CloudUpgradeRepairReport{
-		Class:         UpgradeRepairClassRepairable,
-		ReasonCode:    "upgrade_repair_backfill_sync_journal",
-		Message:       fmt.Sprintf("project %q has deterministic local sync metadata gaps", project),
-		PlannedAction: "backfill_sync_journal",
-		Applied:       false,
-	}
+	report := baseReport
+	report.Class = UpgradeRepairClassRepairable
+	report.ReasonCode = "upgrade_repair_backfill_sync_journal"
+	report.Message = fmt.Sprintf("project %q has deterministic local sync metadata gaps", project)
+	report.PlannedAction = "backfill_sync_journal"
 	if !apply {
 		return report, nil
 	}
 
-	if err := s.withTx(func(tx *sql.Tx) error {
-		return s.backfillProjectSyncMutationsTx(tx, project)
-	}); err != nil {
+	if err := s.applyCloudUpgradeRepairActions(project, directoryPlan, false, true); err != nil {
 		return CloudUpgradeRepairReport{}, fmt.Errorf("apply cloud upgrade repair: %w", err)
 	}
 	report.Applied = true
+	report.SessionDirectoryBackfillApplied = directoryPlan.PlannedCount
 	_ = s.SaveCloudUpgradeState(CloudUpgradeState{
 		Project:     project,
 		Stage:       UpgradeStageRepairApplied,
@@ -1369,17 +1404,29 @@ type cloudUpgradeLegacyMutationEvaluation struct {
 }
 
 func (s *Store) DiagnoseCloudUpgradeLegacyMutations(project string) (CloudUpgradeLegacyMutationReport, error) {
+	directoryPlan, err := s.planSessionDirectoryBackfill(project)
+	if err != nil {
+		return CloudUpgradeLegacyMutationReport{}, fmt.Errorf("plan session directory backfill: %w", err)
+	}
+	return s.diagnoseCloudUpgradeLegacyMutations(project, directoryPlan)
+}
+
+func (s *Store) diagnoseCloudUpgradeLegacyMutations(project string, directoryPlan cloudUpgradeSessionDirectoryBackfillPlan) (CloudUpgradeLegacyMutationReport, error) {
 	project, _ = NormalizeProject(project)
 	project = strings.TrimSpace(project)
 	if project == "" {
 		return CloudUpgradeLegacyMutationReport{Project: project}, nil
 	}
 
-	evaluations, err := s.evaluateCloudUpgradeLegacyMutations(project)
+	evaluations, err := s.evaluateCloudUpgradeLegacyMutations(project, directoryPlan.Directory)
 	if err != nil {
 		return CloudUpgradeLegacyMutationReport{}, err
 	}
-	report := CloudUpgradeLegacyMutationReport{Project: project}
+	report := CloudUpgradeLegacyMutationReport{
+		Project:                         project,
+		SessionDirectoryBackfillPlanned: directoryPlan.PlannedCount,
+		SessionDirectoryBackfillSkipped: directoryPlan.SkippedCount,
+	}
 	for _, eval := range evaluations {
 		if !eval.hasIssue {
 			continue
@@ -1391,35 +1438,139 @@ func (s *Store) DiagnoseCloudUpgradeLegacyMutations(project string) (CloudUpgrad
 			report.BlockedCount++
 		}
 	}
+	projectless, err := s.listPendingProjectlessMutations()
+	if err != nil {
+		return CloudUpgradeLegacyMutationReport{}, err
+	}
+	report.PendingProjectlessMutationCount = len(projectless)
+	for _, mutation := range projectless {
+		report.ProjectlessFindings = append(report.ProjectlessFindings, CloudUpgradeLegacyMutationFinding{
+			Seq:        mutation.Seq,
+			Entity:     strings.TrimSpace(mutation.Entity),
+			Op:         strings.TrimSpace(mutation.Op),
+			ReasonCode: UpgradeReasonBlockedLegacyMutationManual,
+			Message:    "pending sync mutation has no project; report only, manual review required",
+			Repairable: false,
+			EntityKey:  strings.TrimSpace(mutation.EntityKey),
+			TargetKey:  strings.TrimSpace(mutation.TargetKey),
+			Project:    strings.TrimSpace(mutation.Project),
+		})
+	}
 	return report, nil
 }
 
-func (s *Store) applyCloudUpgradeLegacyMutationRepairs(project string) error {
+func (s *Store) planSessionDirectoryBackfill(project string) (cloudUpgradeSessionDirectoryBackfillPlan, error) {
+	project, _ = NormalizeProject(project)
+	project = strings.TrimSpace(project)
+	if project == "" {
+		return cloudUpgradeSessionDirectoryBackfillPlan{}, nil
+	}
+
+	var emptyCount int
+	if err := s.db.QueryRow(`
+		SELECT COUNT(*)
+		FROM sessions
+		WHERE project = ? AND trim(ifnull(directory, '')) = ''
+	`, project).Scan(&emptyCount); err != nil {
+		return cloudUpgradeSessionDirectoryBackfillPlan{}, err
+	}
+	if emptyCount == 0 {
+		return cloudUpgradeSessionDirectoryBackfillPlan{}, nil
+	}
+
+	rows, err := s.queryItHook(s.db, `
+		SELECT DISTINCT trim(directory)
+		FROM sessions
+		WHERE project = ? AND trim(ifnull(directory, '')) <> ''
+		ORDER BY trim(directory) ASC
+	`, project)
+	if err != nil {
+		return cloudUpgradeSessionDirectoryBackfillPlan{}, err
+	}
+	defer rows.Close()
+
+	candidates := make([]string, 0, 2)
+	for rows.Next() {
+		var directory string
+		if err := rows.Scan(&directory); err != nil {
+			return cloudUpgradeSessionDirectoryBackfillPlan{}, err
+		}
+		candidates = append(candidates, strings.TrimSpace(directory))
+	}
+	if err := rows.Err(); err != nil {
+		return cloudUpgradeSessionDirectoryBackfillPlan{}, err
+	}
+	if len(candidates) != 1 {
+		return cloudUpgradeSessionDirectoryBackfillPlan{SkippedCount: emptyCount}, nil
+	}
+	return cloudUpgradeSessionDirectoryBackfillPlan{Directory: candidates[0], PlannedCount: emptyCount}, nil
+}
+
+func (s *Store) listPendingProjectlessMutations() ([]SyncMutation, error) {
+	rows, err := s.queryItHook(s.db, `
+		SELECT seq, target_key, entity, entity_key, op, payload, source, project, occurred_at, acked_at
+		FROM sync_mutations
+		WHERE target_key = ? AND trim(ifnull(project, '')) = '' AND acked_at IS NULL
+		ORDER BY seq ASC
+	`, DefaultSyncTargetKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	mutations := make([]SyncMutation, 0)
+	for rows.Next() {
+		var m SyncMutation
+		if err := rows.Scan(&m.Seq, &m.TargetKey, &m.Entity, &m.EntityKey, &m.Op, &m.Payload, &m.Source, &m.Project, &m.OccurredAt, &m.AckedAt); err != nil {
+			return nil, err
+		}
+		mutations = append(mutations, m)
+	}
+	return mutations, rows.Err()
+}
+
+func (s *Store) applyCloudUpgradeRepairActions(project string, directoryPlan cloudUpgradeSessionDirectoryBackfillPlan, repairLegacy bool, backfillSync bool) error {
 	project, _ = NormalizeProject(project)
 	project = strings.TrimSpace(project)
 	if project == "" {
 		return nil
 	}
 	return s.withTx(func(tx *sql.Tx) error {
-		mutations, err := s.listPendingProjectMutationsTx(tx, project)
-		if err != nil {
-			return err
-		}
-		for _, mutation := range mutations {
-			eval, err := s.evaluateCloudUpgradeLegacyMutationTx(tx, mutation)
+		if directoryPlan.PlannedCount > 0 {
+			_, err := s.execHook(tx, `
+				UPDATE sessions
+				SET directory = ?
+				WHERE project = ? AND trim(ifnull(directory, '')) = ''
+			`, directoryPlan.Directory, project)
 			if err != nil {
 				return err
 			}
-			if !eval.hasIssue || !eval.canRepair || strings.TrimSpace(eval.repairedPayload) == "" {
-				continue
+		}
+		if repairLegacy {
+			mutations, err := s.listPendingProjectMutationsTx(tx, project)
+			if err != nil {
+				return err
 			}
-			if _, err := s.execHook(tx,
-				`UPDATE sync_mutations SET payload = ? WHERE target_key = ? AND project = ? AND seq = ? AND acked_at IS NULL`,
-				eval.repairedPayload,
-				DefaultSyncTargetKey,
-				project,
-				mutation.Seq,
-			); err != nil {
+			for _, mutation := range mutations {
+				eval, err := s.evaluateCloudUpgradeLegacyMutationTx(tx, mutation, directoryPlan.Directory)
+				if err != nil {
+					return err
+				}
+				if !eval.hasIssue || !eval.canRepair || strings.TrimSpace(eval.repairedPayload) == "" {
+					continue
+				}
+				if _, err := s.execHook(tx,
+					`UPDATE sync_mutations SET payload = ? WHERE target_key = ? AND project = ? AND seq = ? AND acked_at IS NULL`,
+					eval.repairedPayload,
+					DefaultSyncTargetKey,
+					project,
+					mutation.Seq,
+				); err != nil {
+					return err
+				}
+			}
+		}
+		if backfillSync {
+			if err := s.backfillProjectSyncMutationsTx(tx, project); err != nil {
 				return err
 			}
 		}
@@ -1427,7 +1578,19 @@ func (s *Store) applyCloudUpgradeLegacyMutationRepairs(project string) error {
 	})
 }
 
-func (s *Store) evaluateCloudUpgradeLegacyMutations(project string) ([]cloudUpgradeLegacyMutationEvaluation, error) {
+func firstBlockedCloudUpgradeLegacyMutationFinding(report CloudUpgradeLegacyMutationReport) CloudUpgradeLegacyMutationFinding {
+	for _, finding := range report.Findings {
+		if !finding.Repairable {
+			return finding
+		}
+	}
+	if len(report.Findings) > 0 {
+		return report.Findings[0]
+	}
+	return CloudUpgradeLegacyMutationFinding{}
+}
+
+func (s *Store) evaluateCloudUpgradeLegacyMutations(project, plannedSessionDirectory string) ([]cloudUpgradeLegacyMutationEvaluation, error) {
 	return s.withReadTx(func(tx *sql.Tx) ([]cloudUpgradeLegacyMutationEvaluation, error) {
 		mutations, err := s.listPendingProjectMutationsTx(tx, project)
 		if err != nil {
@@ -1435,7 +1598,7 @@ func (s *Store) evaluateCloudUpgradeLegacyMutations(project string) ([]cloudUpgr
 		}
 		evaluations := make([]cloudUpgradeLegacyMutationEvaluation, 0, len(mutations))
 		for _, mutation := range mutations {
-			eval, err := s.evaluateCloudUpgradeLegacyMutationTx(tx, mutation)
+			eval, err := s.evaluateCloudUpgradeLegacyMutationTx(tx, mutation, plannedSessionDirectory)
 			if err != nil {
 				return nil, err
 			}
@@ -1476,7 +1639,7 @@ func (s *Store) listPendingProjectMutationsTx(tx *sql.Tx, project string) ([]Syn
 	return mutations, rows.Err()
 }
 
-func (s *Store) evaluateCloudUpgradeLegacyMutationTx(tx *sql.Tx, mutation SyncMutation) (cloudUpgradeLegacyMutationEvaluation, error) {
+func (s *Store) evaluateCloudUpgradeLegacyMutationTx(tx *sql.Tx, mutation SyncMutation, plannedSessionDirectory string) (cloudUpgradeLegacyMutationEvaluation, error) {
 	entity := strings.TrimSpace(mutation.Entity)
 	op := strings.TrimSpace(mutation.Op)
 	payload := strings.TrimSpace(mutation.Payload)
@@ -1536,16 +1699,24 @@ func (s *Store) evaluateCloudUpgradeLegacyMutationTx(tx *sql.Tx, mutation SyncMu
 			return blocked(UpgradeReasonBlockedLegacyMutationManual, fmt.Sprintf("session entity_key %q does not match payload id %q", mutation.EntityKey, body.ID)), nil
 		}
 		if op == SyncOpUpsert && body.Directory == "" {
-			var directory string
-			err := tx.QueryRow(`SELECT ifnull(directory, '') FROM sessions WHERE id = ?`, body.ID).Scan(&directory)
+			var sessionProject, directory string
+			err := tx.QueryRow(`SELECT ifnull(project, ''), ifnull(directory, '') FROM sessions WHERE id = ?`, body.ID).Scan(&sessionProject, &directory)
 			if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(directory) == "" {
+				if err == nil && strings.TrimSpace(plannedSessionDirectory) != "" && strings.TrimSpace(sessionProject) == strings.TrimSpace(mutation.Project) {
+					body.Directory = strings.TrimSpace(plannedSessionDirectory)
+					changed = true
+				} else {
+					return blocked(UpgradeReasonBlockedLegacyMutationManual, "session payload directory is required and cannot be inferred from local state"), nil
+				}
+			} else if err != nil {
+				return cloudUpgradeLegacyMutationEvaluation{}, err
+			} else {
+				body.Directory = strings.TrimSpace(directory)
+				changed = true
+			}
+			if body.Directory == "" {
 				return blocked(UpgradeReasonBlockedLegacyMutationManual, "session payload directory is required and cannot be inferred from local state"), nil
 			}
-			if err != nil {
-				return cloudUpgradeLegacyMutationEvaluation{}, err
-			}
-			body.Directory = strings.TrimSpace(directory)
-			changed = true
 		}
 		if !changed {
 			return cloudUpgradeLegacyMutationEvaluation{}, nil

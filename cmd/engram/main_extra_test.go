@@ -980,6 +980,221 @@ func TestCmdCloudUpgradeDoctorRequiresProjectAndIsDeterministic(t *testing.T) {
 	})
 }
 
+func TestCmdCloudUpgradeReportsProjectlessAndDirectoryBackfill(t *testing.T) {
+	stubExitWithPanic(t)
+	stubRuntimeHooks(t)
+
+	t.Run("doctor reports pending projectless mutations", func(t *testing.T) {
+		cfg := testConfig(t)
+		if err := saveCloudConfig(cfg, &cloudConfig{ServerURL: "https://cloud.example.test"}); err != nil {
+			t.Fatalf("save cloud config: %v", err)
+		}
+		s, err := store.New(cfg)
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		if err := s.EnrollProject("proj-projectless"); err != nil {
+			_ = s.Close()
+			t.Fatalf("enroll project: %v", err)
+		}
+		_ = s.Close()
+
+		db, err := sql.Open("sqlite", filepath.Join(cfg.DataDir, "engram.db"))
+		if err != nil {
+			t.Fatalf("open raw db: %v", err)
+		}
+		defer db.Close()
+		if _, err := db.Exec(
+			`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, '')`,
+			store.DefaultSyncTargetKey,
+			store.SyncEntitySession,
+			"projectless-cli-s1",
+			store.SyncOpUpsert,
+			`{"id":"projectless-cli-s1","project":"","directory":"/tmp/projectless-cli"}`,
+			store.SyncSourceLocal,
+		); err != nil {
+			t.Fatalf("insert projectless mutation: %v", err)
+		}
+
+		withArgs(t, "engram", "cloud", "upgrade", "doctor", "--project", "proj-projectless")
+		stdout, stderr, recovered := captureOutputAndRecover(t, func() { cmdCloud(cfg) })
+		if recovered != nil || stderr != "" {
+			t.Fatalf("doctor should succeed, panic=%v stderr=%q", recovered, stderr)
+		}
+		if !strings.Contains(stdout, "pending_projectless_mutations: 1") {
+			t.Fatalf("expected projectless mutation count in doctor output, got %q", stdout)
+		}
+	})
+
+	t.Run("repair dry-run reports session directory backfill", func(t *testing.T) {
+		cfg := testConfig(t)
+		s, err := store.New(cfg)
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		if err := s.EnrollProject("proj-dir-cli"); err != nil {
+			_ = s.Close()
+			t.Fatalf("enroll project: %v", err)
+		}
+		_ = s.Close()
+
+		db, err := sql.Open("sqlite", filepath.Join(cfg.DataDir, "engram.db"))
+		if err != nil {
+			t.Fatalf("open raw db: %v", err)
+		}
+		defer db.Close()
+		if _, err := db.Exec(`INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "proj-dir-cli-empty", "proj-dir-cli", ""); err != nil {
+			t.Fatalf("insert empty directory session: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "proj-dir-cli-canonical", "proj-dir-cli", "/tmp/proj-dir-cli"); err != nil {
+			t.Fatalf("insert canonical directory session: %v", err)
+		}
+		if _, err := db.Exec(
+			`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			store.DefaultSyncTargetKey,
+			store.SyncEntitySession,
+			"proj-dir-cli-empty",
+			store.SyncOpUpsert,
+			`{"id":"proj-dir-cli-empty","project":"proj-dir-cli"}`,
+			store.SyncSourceLocal,
+			"proj-dir-cli",
+		); err != nil {
+			t.Fatalf("insert repairable legacy session mutation: %v", err)
+		}
+
+		withArgs(t, "engram", "cloud", "upgrade", "repair", "--project", "proj-dir-cli", "--dry-run")
+		stdout, stderr, recovered := captureOutputAndRecover(t, func() { cmdCloud(cfg) })
+		if recovered != nil || stderr != "" {
+			t.Fatalf("repair dry-run should succeed, panic=%v stderr=%q", recovered, stderr)
+		}
+		if !strings.Contains(stdout, "reason_code: upgrade_repairable_legacy_mutation_payload") ||
+			!strings.Contains(stdout, "session_directory_backfill_planned: 1") ||
+			!strings.Contains(stdout, "legacy_mutation_repairable_count: 1") {
+			t.Fatalf("expected directory backfill and legacy payload output, got %q", stdout)
+		}
+	})
+
+	t.Run("doctor reports repairable session directory backfill", func(t *testing.T) {
+		cfg := testConfig(t)
+		if err := saveCloudConfig(cfg, &cloudConfig{ServerURL: "https://cloud.example.test"}); err != nil {
+			t.Fatalf("save cloud config: %v", err)
+		}
+		s, err := store.New(cfg)
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		if err := s.EnrollProject("proj-dir-doctor"); err != nil {
+			_ = s.Close()
+			t.Fatalf("enroll project: %v", err)
+		}
+		_ = s.Close()
+
+		db, err := sql.Open("sqlite", filepath.Join(cfg.DataDir, "engram.db"))
+		if err != nil {
+			t.Fatalf("open raw db: %v", err)
+		}
+		defer db.Close()
+		if _, err := db.Exec(`INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "proj-dir-doctor-empty", "proj-dir-doctor", ""); err != nil {
+			t.Fatalf("insert empty directory session: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "proj-dir-doctor-canonical", "proj-dir-doctor", "/tmp/proj-dir-doctor"); err != nil {
+			t.Fatalf("insert canonical directory session: %v", err)
+		}
+		if _, err := db.Exec(
+			`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			store.DefaultSyncTargetKey,
+			store.SyncEntitySession,
+			"proj-dir-doctor-empty",
+			store.SyncOpUpsert,
+			`{"id":"proj-dir-doctor-empty","project":"proj-dir-doctor"}`,
+			store.SyncSourceLocal,
+			"proj-dir-doctor",
+		); err != nil {
+			t.Fatalf("insert repairable legacy session mutation: %v", err)
+		}
+
+		withArgs(t, "engram", "cloud", "upgrade", "doctor", "--project", "proj-dir-doctor")
+		stdout, stderr, recovered := captureOutputAndRecover(t, func() { cmdCloud(cfg) })
+		if recovered != nil || stderr != "" {
+			t.Fatalf("doctor should succeed, panic=%v stderr=%q", recovered, stderr)
+		}
+		if strings.Contains(stdout, "manual-action-required") ||
+			!strings.Contains(stdout, "reason_code: upgrade_repairable_legacy_mutation_payload") ||
+			!strings.Contains(stdout, "session_directory_backfill_planned: 1") {
+			t.Fatalf("expected repairable directory backfill doctor output, got %q", stdout)
+		}
+	})
+
+	t.Run("doctor blocks skipped-only session directory backfill", func(t *testing.T) {
+		cfg := testConfig(t)
+		if err := saveCloudConfig(cfg, &cloudConfig{ServerURL: "https://cloud.example.test"}); err != nil {
+			t.Fatalf("save cloud config: %v", err)
+		}
+		s, err := store.New(cfg)
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		if err := s.EnrollProject("proj-dir-skipped"); err != nil {
+			_ = s.Close()
+			t.Fatalf("enroll project: %v", err)
+		}
+		_ = s.Close()
+
+		db, err := sql.Open("sqlite", filepath.Join(cfg.DataDir, "engram.db"))
+		if err != nil {
+			t.Fatalf("open raw db: %v", err)
+		}
+		defer db.Close()
+		for _, row := range []struct {
+			id        string
+			directory string
+		}{
+			{id: "proj-dir-skipped-empty", directory: ""},
+			{id: "proj-dir-skipped-a", directory: "/tmp/proj-dir-skipped-a"},
+			{id: "proj-dir-skipped-b", directory: "/tmp/proj-dir-skipped-b"},
+		} {
+			if _, err := db.Exec(`INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, row.id, "proj-dir-skipped", row.directory); err != nil {
+				t.Fatalf("insert session %s: %v", row.id, err)
+			}
+		}
+		if _, err := db.Exec(`DELETE FROM sync_mutations WHERE entity_key IN (?, ?, ?)`, "proj-dir-skipped-empty", "proj-dir-skipped-a", "proj-dir-skipped-b"); err != nil {
+			t.Fatalf("clear session insert mutations: %v", err)
+		}
+
+		withArgs(t, "engram", "cloud", "upgrade", "doctor", "--project", "proj-dir-skipped")
+		stdout, stderr, recovered := captureOutputAndRecover(t, func() { cmdCloud(cfg) })
+		if recovered != nil || stderr != "" {
+			t.Fatalf("doctor should succeed, panic=%v stderr=%q", recovered, stderr)
+		}
+		if !strings.Contains(stdout, "status: blocked") ||
+			!strings.Contains(stdout, "class: blocked") ||
+			!strings.Contains(stdout, "reason_code: upgrade_blocked_legacy_mutation_manual") ||
+			!strings.Contains(stdout, "manual-action-required") ||
+			!strings.Contains(stdout, "session_directory_backfill_skipped: 1") {
+			t.Fatalf("expected skipped-only directory backfill to block doctor, got %q", stdout)
+		}
+
+	})
+}
+
+func TestLegacyMutationGatesBlockSkippedOnlyDirectoryBackfill(t *testing.T) {
+	report := store.CloudUpgradeLegacyMutationReport{SessionDirectoryBackfillSkipped: 1}
+
+	bootstrapErr := legacyMutationBootstrapPreflightError("proj-dir-skipped", report)
+	if bootstrapErr == nil ||
+		!strings.Contains(bootstrapErr.Error(), "legacy mutation payloads require manual action before bootstrap") ||
+		!strings.Contains(bootstrapErr.Error(), "cannot be deterministically inferred") {
+		t.Fatalf("expected skipped-only bootstrap gate to require manual action, got %v", bootstrapErr)
+	}
+
+	reasonCode, message, blocked := cloudSyncLegacyMutationPreflightBlock("proj-dir-skipped", report)
+	if !blocked || reasonCode != store.UpgradeReasonBlockedLegacyMutationManual ||
+		!strings.Contains(message, "legacy mutation payloads require manual action before cloud sync") ||
+		!strings.Contains(message, "cannot be deterministically inferred") {
+		t.Fatalf("expected skipped-only sync preflight to require manual action, blocked=%t reason=%q message=%q", blocked, reasonCode, message)
+	}
+}
+
 func TestCmdSyncCloudPreflightsLegacyMutationPayloads(t *testing.T) {
 	stubExitWithPanic(t)
 	stubRuntimeHooks(t)

@@ -1987,6 +1987,201 @@ func TestUpgradeRepairDryRunAndApply(t *testing.T) {
 		}
 	})
 
+	t.Run("dry-run reports inferable session directory backfill without mutation", func(t *testing.T) {
+		s := newTestStore(t)
+		if _, err := s.execHook(s.db, `INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "dir-dry-empty", "dir-dry", ""); err != nil {
+			t.Fatalf("insert empty directory session: %v", err)
+		}
+		if _, err := s.execHook(s.db, `INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "dir-dry-canonical", "dir-dry", "/tmp/dir-dry"); err != nil {
+			t.Fatalf("insert canonical directory session: %v", err)
+		}
+		if err := s.EnrollProject("dir-dry"); err != nil {
+			t.Fatalf("enroll project: %v", err)
+		}
+		if _, err := s.execHook(s.db,
+			`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			DefaultSyncTargetKey,
+			SyncEntitySession,
+			"dir-dry-empty",
+			SyncOpUpsert,
+			`{"id":"dir-dry-empty","project":"dir-dry"}`,
+			SyncSourceLocal,
+			"dir-dry",
+		); err != nil {
+			t.Fatalf("insert repairable legacy session mutation: %v", err)
+		}
+
+		diagnosis, err := s.DiagnoseCloudUpgradeLegacyMutations("dir-dry")
+		if err != nil {
+			t.Fatalf("diagnose directory backfill: %v", err)
+		}
+		if diagnosis.BlockedCount != 0 || diagnosis.RepairableCount == 0 || diagnosis.SessionDirectoryBackfillPlanned != 1 {
+			t.Fatalf("expected diagnosis to match repairable directory backfill plan, got %+v", diagnosis)
+		}
+
+		report, err := s.RepairCloudUpgrade("dir-dry", false)
+		if err != nil {
+			t.Fatalf("dry-run directory backfill: %v", err)
+		}
+		if report.Class != UpgradeRepairClassRepairable || report.ReasonCode != UpgradeReasonRepairableLegacyMutationPayload || report.SessionDirectoryBackfillPlanned != 1 || report.LegacyMutationRepairableCount == 0 || report.Applied {
+			t.Fatalf("expected dry-run directory and legacy repair report, got %+v", report)
+		}
+		if got := scalarString(t, s, `SELECT directory FROM sessions WHERE id = 'dir-dry-empty'`); got != "" {
+			t.Fatalf("dry-run must not mutate directory, got %q", got)
+		}
+	})
+
+	t.Run("apply backfills session directory before legacy payload repair", func(t *testing.T) {
+		s := newTestStore(t)
+		if _, err := s.execHook(s.db, `INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "dir-legacy-empty", "dir-legacy", ""); err != nil {
+			t.Fatalf("insert empty directory session: %v", err)
+		}
+		if _, err := s.execHook(s.db, `INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "dir-legacy-canonical", "dir-legacy", "/tmp/dir-legacy"); err != nil {
+			t.Fatalf("insert canonical directory session: %v", err)
+		}
+		if err := s.EnrollProject("dir-legacy"); err != nil {
+			t.Fatalf("enroll project: %v", err)
+		}
+		if _, err := s.execHook(s.db,
+			`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			DefaultSyncTargetKey,
+			SyncEntitySession,
+			"dir-legacy-empty",
+			SyncOpUpsert,
+			`{"id":"dir-legacy-empty","project":"dir-legacy"}`,
+			SyncSourceLocal,
+			"dir-legacy",
+		); err != nil {
+			t.Fatalf("insert legacy session mutation: %v", err)
+		}
+
+		report, err := s.RepairCloudUpgrade("dir-legacy", true)
+		if err != nil {
+			t.Fatalf("apply directory and payload repair: %v", err)
+		}
+		if report.Class != UpgradeRepairClassRepairable || !report.Applied || report.SessionDirectoryBackfillApplied != 1 {
+			t.Fatalf("expected applied directory + payload repair, got %+v", report)
+		}
+		if got := scalarString(t, s, `SELECT directory FROM sessions WHERE id = 'dir-legacy-empty'`); got != "/tmp/dir-legacy" {
+			t.Fatalf("expected session directory backfilled, got %q", got)
+		}
+
+		var repairedPayload string
+		if err := s.db.QueryRow(`SELECT payload FROM sync_mutations WHERE entity = ? AND entity_key = ? ORDER BY seq DESC LIMIT 1`, SyncEntitySession, "dir-legacy-empty").Scan(&repairedPayload); err != nil {
+			t.Fatalf("load repaired payload: %v", err)
+		}
+		var repaired syncSessionPayload
+		if err := decodeSyncPayload([]byte(repairedPayload), &repaired); err != nil {
+			t.Fatalf("decode repaired session payload: %v", err)
+		}
+		if repaired.Directory != "/tmp/dir-legacy" {
+			t.Fatalf("expected repaired payload directory, got %+v", repaired)
+		}
+	})
+
+	t.Run("apply does not backfill session directory when later legacy diagnosis is blocked", func(t *testing.T) {
+		s := newTestStore(t)
+		if err := s.EnrollProject("dir-blocked"); err != nil {
+			t.Fatalf("enroll project: %v", err)
+		}
+		if _, err := s.execHook(s.db, `INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "dir-blocked-empty", "dir-blocked", ""); err != nil {
+			t.Fatalf("insert empty directory session: %v", err)
+		}
+		if _, err := s.execHook(s.db, `INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "dir-blocked-canonical", "dir-blocked", "/tmp/dir-blocked"); err != nil {
+			t.Fatalf("insert canonical directory session: %v", err)
+		}
+		if _, err := s.execHook(s.db,
+			`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			DefaultSyncTargetKey,
+			SyncEntitySession,
+			"dir-blocked-empty",
+			"replace",
+			`{"id":"dir-blocked-empty","project":"dir-blocked"}`,
+			SyncSourceLocal,
+			"dir-blocked",
+		); err != nil {
+			t.Fatalf("insert blocked legacy session mutation: %v", err)
+		}
+
+		report, err := s.RepairCloudUpgrade("dir-blocked", true)
+		if err != nil {
+			t.Fatalf("repair blocked legacy mutation: %v", err)
+		}
+		if report.Class != UpgradeRepairClassBlocked || report.Applied || report.SessionDirectoryBackfillPlanned != 1 || report.SessionDirectoryBackfillApplied != 0 || report.LegacyMutationBlockedCount != 1 {
+			t.Fatalf("expected blocked report without applied directory backfill, got %+v", report)
+		}
+		if got := scalarString(t, s, `SELECT directory FROM sessions WHERE id = 'dir-blocked-empty'`); got != "" {
+			t.Fatalf("blocked repair must not mutate directory, got %q", got)
+		}
+	})
+
+	t.Run("ambiguous session directory backfill is blocked without mutation", func(t *testing.T) {
+		s := newTestStore(t)
+		for _, row := range []struct {
+			id        string
+			directory string
+		}{
+			{id: "dir-amb-empty", directory: ""},
+			{id: "dir-amb-a", directory: "/tmp/dir-amb-a"},
+			{id: "dir-amb-b", directory: "/tmp/dir-amb-b"},
+		} {
+			if _, err := s.execHook(s.db, `INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, row.id, "dir-amb", row.directory); err != nil {
+				t.Fatalf("insert session %s: %v", row.id, err)
+			}
+		}
+		if err := s.EnrollProject("dir-amb"); err != nil {
+			t.Fatalf("enroll project: %v", err)
+		}
+
+		report, err := s.RepairCloudUpgrade("dir-amb", true)
+		if err != nil {
+			t.Fatalf("repair ambiguous directory: %v", err)
+		}
+		if report.Class != UpgradeRepairClassBlocked || report.SessionDirectoryBackfillSkipped != 1 || report.Applied {
+			t.Fatalf("expected blocked skipped directory report, got %+v", report)
+		}
+		if got := scalarString(t, s, `SELECT directory FROM sessions WHERE id = 'dir-amb-empty'`); got != "" {
+			t.Fatalf("ambiguous backfill must not mutate directory, got %q", got)
+		}
+	})
+
+	t.Run("projectless pending mutations are reported but not repaired", func(t *testing.T) {
+		s := newTestStore(t)
+		if err := s.EnrollProject("projectless-report"); err != nil {
+			t.Fatalf("enroll project: %v", err)
+		}
+		if _, err := s.execHook(s.db,
+			`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, '')`,
+			DefaultSyncTargetKey,
+			SyncEntitySession,
+			"projectless-s1",
+			SyncOpUpsert,
+			`{"id":"projectless-s1","project":"","directory":"/tmp/projectless"}`,
+			SyncSourceLocal,
+		); err != nil {
+			t.Fatalf("insert projectless mutation: %v", err)
+		}
+
+		diagnosis, err := s.DiagnoseCloudUpgradeLegacyMutations("projectless-report")
+		if err != nil {
+			t.Fatalf("diagnose projectless mutations: %v", err)
+		}
+		if diagnosis.PendingProjectlessMutationCount != 1 || len(diagnosis.ProjectlessFindings) != 1 || diagnosis.BlockedCount != 0 || diagnosis.RepairableCount != 0 {
+			t.Fatalf("expected separate projectless report only, got %+v", diagnosis)
+		}
+
+		report, err := s.RepairCloudUpgrade("projectless-report", true)
+		if err != nil {
+			t.Fatalf("repair with projectless mutation: %v", err)
+		}
+		if report.PendingProjectlessMutationCount != 1 || report.Applied {
+			t.Fatalf("expected projectless reporting without apply, got %+v", report)
+		}
+		if got := scalarInt(t, s, `SELECT COUNT(*) FROM sync_mutations WHERE project = '' AND acked_at IS NULL`); got != 1 {
+			t.Fatalf("projectless mutation must remain pending, got %d", got)
+		}
+	})
+
 	t.Run("blocked ambiguity is not auto-mutated", func(t *testing.T) {
 		s := newTestStore(t)
 		report, err := s.RepairCloudUpgrade("unregistered-proj", true)
