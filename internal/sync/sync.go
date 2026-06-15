@@ -340,6 +340,9 @@ func (sy *Syncer) Export(createdBy string, project string) (*SyncResult, error) 
 	if err := sy.ensureCloudPreflight(project); err != nil {
 		return nil, err
 	}
+	if err := sy.ensureCloudExportPreflight(project); err != nil {
+		return nil, err
+	}
 
 	// Pre-flight: ensure the sync directory structure exists for filesystem transports.
 	// This preserves the original error ordering where "create chunks dir" was the
@@ -1065,6 +1068,70 @@ func (sy *Syncer) ensureCloudPreflight(project string) error {
 	message := fmt.Sprintf("project %q is not enrolled for cloud sync", projectName)
 	_ = sy.store.MarkSyncBlocked(cloudTargetKey(projectName), "blocked_unenrolled", message)
 	return fmt.Errorf("cloud sync blocked_unenrolled: %s", message)
+}
+
+func (sy *Syncer) ensureCloudExportPreflight(project string) error {
+	if !sy.cloudMode {
+		return nil
+	}
+	projectName := strings.TrimSpace(project)
+	if projectName == "" {
+		projectName = sy.project
+	}
+	projectName, _ = store.NormalizeProject(projectName)
+	projectName = strings.TrimSpace(projectName)
+	if projectName == "" {
+		return nil
+	}
+
+	report, err := sy.store.DiagnoseCloudUpgradeLegacyMutations(projectName)
+	if err != nil {
+		return fmt.Errorf("cloud sync legacy mutation preflight: %w", err)
+	}
+	reasonCode, message, blocked := cloudExportLegacyMutationPreflightBlock(projectName, report)
+	if !blocked {
+		return nil
+	}
+
+	_ = sy.store.MarkSyncBlocked(cloudTargetKey(projectName), reasonCode, message)
+	return fmt.Errorf("cloud sync %s: %s", reasonCode, message)
+}
+
+func cloudExportLegacyMutationPreflightBlock(project string, report store.CloudUpgradeLegacyMutationReport) (string, string, bool) {
+	if report.BlockedCount == 0 && report.RepairableCount == 0 && report.SessionDirectoryBackfillPlanned == 0 && report.SessionDirectoryBackfillSkipped == 0 && report.PendingProjectlessMutationCount == 0 {
+		return "", "", false
+	}
+	if report.PendingProjectlessMutationCount > 0 {
+		return store.UpgradeReasonBlockedLegacyMutationManual,
+			fmt.Sprintf("legacy mutation payloads require manual action before cloud sync for project %q: %d pending sync mutation(s) have no project; inspect with `engram cloud upgrade doctor --project %s`", project, report.PendingProjectlessMutationCount, project),
+			true
+	}
+	if report.BlockedCount > 0 {
+		first := firstBlockedLegacyMutationFinding(report)
+		return store.UpgradeReasonBlockedLegacyMutationManual,
+			fmt.Sprintf("legacy mutation payloads require manual action before cloud sync for project %q (seq=%d entity=%s op=%s): %s; inspect with `engram cloud upgrade doctor --project %s` and run `engram cloud upgrade repair --project %s --apply` for deterministic repairs", project, first.Seq, first.Entity, first.Op, first.Message, project, project),
+			true
+	}
+	if report.SessionDirectoryBackfillSkipped > 0 {
+		return store.UpgradeReasonBlockedLegacyMutationManual,
+			fmt.Sprintf("legacy mutation payloads require manual action before cloud sync for project %q: %d session directory value(s) cannot be deterministically inferred; inspect with `engram cloud upgrade doctor --project %s`", project, report.SessionDirectoryBackfillSkipped, project),
+			true
+	}
+	return store.UpgradeReasonRepairableLegacyMutationPayload,
+		fmt.Sprintf("legacy mutation payloads require repair before cloud sync for project %q: run `engram cloud upgrade doctor --project %s` then `engram cloud upgrade repair --project %s --apply`", project, project, project),
+		true
+}
+
+func firstBlockedLegacyMutationFinding(report store.CloudUpgradeLegacyMutationReport) store.CloudUpgradeLegacyMutationFinding {
+	for _, finding := range report.Findings {
+		if !finding.Repairable {
+			return finding
+		}
+	}
+	if len(report.Findings) > 0 {
+		return report.Findings[0]
+	}
+	return store.CloudUpgradeLegacyMutationFinding{}
 }
 
 func cloudTargetKey(project string) string {

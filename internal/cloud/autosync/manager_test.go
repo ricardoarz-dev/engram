@@ -28,7 +28,10 @@ type fakeLocalStore struct {
 	appliedMuts       []store.SyncMutation
 	acquireGranted    bool
 	ackedSeqs         []int64
+	listPendingCalls  int
 	nonEnrolledCounts []store.PendingSyncMutationProjectCount
+	enrolledProjects  []store.EnrolledProject
+	legacyReports     map[string]store.CloudUpgradeLegacyMutationReport
 }
 
 func newFakeLocalStore() *fakeLocalStore {
@@ -54,6 +57,7 @@ func (s *fakeLocalStore) GetSyncState(_ string) (*store.SyncState, error) {
 func (s *fakeLocalStore) ListPendingSyncMutations(_ string, limit int) ([]store.SyncMutation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.listPendingCalls++
 	if s.pushErr != nil {
 		return nil, s.pushErr
 	}
@@ -67,10 +71,50 @@ func (s *fakeLocalStore) ListPendingSyncMutations(_ string, limit int) ([]store.
 	return s.mutations[:n], nil
 }
 
+func (s *fakeLocalStore) ListEnrolledProjects() ([]store.EnrolledProject, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]store.EnrolledProject(nil), s.enrolledProjects...), nil
+}
+
+func (s *fakeLocalStore) DiagnoseCloudUpgradeLegacyMutations(project string) (store.CloudUpgradeLegacyMutationReport, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.legacyReports != nil {
+		if report, ok := s.legacyReports[project]; ok {
+			return report, nil
+		}
+	}
+	return store.CloudUpgradeLegacyMutationReport{Project: project}, nil
+}
+
+func (s *fakeLocalStore) seedLegacyReport(project string, report store.CloudUpgradeLegacyMutationReport) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.legacyReports == nil {
+		s.legacyReports = make(map[string]store.CloudUpgradeLegacyMutationReport)
+	}
+	s.enrolledProjects = append(s.enrolledProjects, store.EnrolledProject{Project: project})
+	report.Project = project
+	s.legacyReports[project] = report
+}
+
 func (s *fakeLocalStore) CountPendingNonEnrolledSyncMutations(_ string) ([]store.PendingSyncMutationProjectCount, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]store.PendingSyncMutationProjectCount(nil), s.nonEnrolledCounts...), nil
+}
+
+func (s *fakeLocalStore) CountPendingProjectlessSyncMutations(_ string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for _, mutation := range s.mutations {
+		if strings.TrimSpace(mutation.Project) == "" && mutation.AckedAt == nil {
+			count++
+		}
+	}
+	return count, nil
 }
 
 func (s *fakeLocalStore) AckSyncMutations(_ string, _ int64) error { return nil }
@@ -201,6 +245,155 @@ func TestManagerPushNoPendingDoesNotPushOrAck(t *testing.T) {
 	ls.mu.Unlock()
 	if len(acked) != 0 {
 		t.Fatalf("expected no ack without pending mutations, got %v", acked)
+	}
+}
+
+func TestManagerPushBlocksProjectlessPendingBeforeTransportOrAck(t *testing.T) {
+	ls := newFakeLocalStore()
+	ls.mutations = []store.SyncMutation{
+		{Seq: 1, Entity: "session", EntityKey: "s1", Op: "upsert", Project: "proj-a", Payload: `{"id":"s1","project":"proj-a"}`},
+		{Seq: 2, Entity: "session", EntityKey: "legacy-s1", Op: "upsert", Project: "", Payload: `{"id":"legacy-s1","project":""}`},
+	}
+	tr := newFakeTransport()
+	mgr := New(ls, tr, DefaultConfig())
+
+	mgr.cycle(context.Background())
+
+	if got := atomic.LoadInt32(&tr.pushCalls); got != 0 {
+		t.Fatalf("expected projectless pending mutation to block before transport push, got %d calls", got)
+	}
+	ls.mu.Lock()
+	acked := append([]int64(nil), ls.ackedSeqs...)
+	blockedReason := ls.blockedReason
+	blockedMessage := ls.blockedMessage
+	ls.mu.Unlock()
+	if len(acked) != 0 {
+		t.Fatalf("expected no ack for projectless pending mutation, got %v", acked)
+	}
+	if blockedReason != store.UpgradeReasonBlockedLegacyMutationManual {
+		t.Fatalf("expected projectless block reason %q, got %q", store.UpgradeReasonBlockedLegacyMutationManual, blockedReason)
+	}
+	if !strings.Contains(blockedMessage, "pending sync mutation(s) have no project") || !strings.Contains(blockedMessage, "engram cloud upgrade doctor --project <project>") {
+		t.Fatalf("expected manual doctor guidance for projectless pending mutation, got %q", blockedMessage)
+	}
+	status := mgr.Status()
+	if status.Phase != PhasePushFailed || status.ReasonCode != store.UpgradeReasonBlockedLegacyMutationManual {
+		t.Fatalf("expected blocked push status for projectless pending mutation, got %+v", status)
+	}
+}
+
+func TestManagerPushBlocksProjectlessPendingBeyondBatchBeforeTransportOrAck(t *testing.T) {
+	ls := newFakeLocalStore()
+	ls.mutations = []store.SyncMutation{
+		{Seq: 1, Entity: "session", EntityKey: "s1", Op: "upsert", Project: "proj-a", Payload: `{"id":"s1","project":"proj-a"}`},
+		{Seq: 2, Entity: "session", EntityKey: "s2", Op: "upsert", Project: "proj-a", Payload: `{"id":"s2","project":"proj-a"}`},
+		{Seq: 3, Entity: "session", EntityKey: "legacy-s1", Op: "upsert", Project: "", Payload: `{"id":"legacy-s1","project":""}`},
+	}
+	tr := newFakeTransport()
+	cfg := DefaultConfig()
+	cfg.PushBatchSize = 2
+	mgr := New(ls, tr, cfg)
+
+	mgr.cycle(context.Background())
+
+	if got := atomic.LoadInt32(&tr.pushCalls); got != 0 {
+		t.Fatalf("expected projectless pending mutation beyond batch to block before transport push, got %d calls", got)
+	}
+	ls.mu.Lock()
+	acked := append([]int64(nil), ls.ackedSeqs...)
+	blockedReason := ls.blockedReason
+	ls.mu.Unlock()
+	if len(acked) != 0 {
+		t.Fatalf("expected no ack before projectless pending mutation is resolved, got %v", acked)
+	}
+	if blockedReason != store.UpgradeReasonBlockedLegacyMutationManual {
+		t.Fatalf("expected projectless block reason %q, got %q", store.UpgradeReasonBlockedLegacyMutationManual, blockedReason)
+	}
+}
+
+func TestManagerPushBlocksLegacyUpgradeRepairStatesBeforeTransportOrAck(t *testing.T) {
+	tests := []struct {
+		name       string
+		report     store.CloudUpgradeLegacyMutationReport
+		wantReason string
+		wantText   string
+	}{
+		{
+			name: "repairable legacy payload",
+			report: store.CloudUpgradeLegacyMutationReport{
+				RepairableCount: 1,
+			},
+			wantReason: store.UpgradeReasonRepairableLegacyMutationPayload,
+			wantText:   "require repair before autosync",
+		},
+		{
+			name: "planned session directory backfill",
+			report: store.CloudUpgradeLegacyMutationReport{
+				SessionDirectoryBackfillPlanned: 1,
+			},
+			wantReason: store.UpgradeReasonRepairableLegacyMutationPayload,
+			wantText:   "require repair before autosync",
+		},
+		{
+			name: "skipped session directory backfill",
+			report: store.CloudUpgradeLegacyMutationReport{
+				SessionDirectoryBackfillSkipped: 1,
+			},
+			wantReason: store.UpgradeReasonBlockedLegacyMutationManual,
+			wantText:   "cannot be deterministically inferred",
+		},
+		{
+			name: "blocked legacy payload",
+			report: store.CloudUpgradeLegacyMutationReport{
+				BlockedCount: 1,
+				Findings: []store.CloudUpgradeLegacyMutationFinding{{
+					Seq:     7,
+					Entity:  store.SyncEntitySession,
+					Op:      store.SyncOpUpsert,
+					Message: "session payload directory is required",
+				}},
+			},
+			wantReason: store.UpgradeReasonBlockedLegacyMutationManual,
+			wantText:   "session payload directory is required",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ls := newFakeLocalStore()
+			ls.mutations = []store.SyncMutation{{Seq: 1, Entity: "session", EntityKey: "s1", Op: "upsert", Project: "proj-a", Payload: `{"id":"s1","project":"proj-a"}`}}
+			ls.seedLegacyReport("proj-a", tt.report)
+			tr := newFakeTransport()
+			mgr := New(ls, tr, DefaultConfig())
+
+			mgr.cycle(context.Background())
+
+			if got := atomic.LoadInt32(&tr.pushCalls); got != 0 {
+				t.Fatalf("expected legacy upgrade state to block before transport push, got %d calls", got)
+			}
+			ls.mu.Lock()
+			acked := append([]int64(nil), ls.ackedSeqs...)
+			listPendingCalls := ls.listPendingCalls
+			blockedReason := ls.blockedReason
+			blockedMessage := ls.blockedMessage
+			ls.mu.Unlock()
+			if listPendingCalls != 0 {
+				t.Fatalf("expected legacy upgrade state to block before listing pending mutations, got %d calls", listPendingCalls)
+			}
+			if len(acked) != 0 {
+				t.Fatalf("expected no ack while legacy upgrade state blocks autosync, got %v", acked)
+			}
+			if blockedReason != tt.wantReason {
+				t.Fatalf("expected block reason %q, got %q", tt.wantReason, blockedReason)
+			}
+			if !strings.Contains(blockedMessage, tt.wantText) || !strings.Contains(blockedMessage, "engram cloud upgrade doctor --project proj-a") {
+				t.Fatalf("expected legacy upgrade guidance containing %q, got %q", tt.wantText, blockedMessage)
+			}
+			status := mgr.Status()
+			if status.Phase != PhasePushFailed || status.ReasonCode != tt.wantReason {
+				t.Fatalf("expected blocked status with reason %q, got %+v", tt.wantReason, status)
+			}
+		})
 	}
 }
 

@@ -78,7 +78,10 @@ type PullMutationsResponse struct {
 // LocalStore is the subset of store.Store methods the manager needs.
 type LocalStore interface {
 	GetSyncState(targetKey string) (*store.SyncState, error)
+	ListEnrolledProjects() ([]store.EnrolledProject, error)
+	DiagnoseCloudUpgradeLegacyMutations(project string) (store.CloudUpgradeLegacyMutationReport, error)
 	ListPendingSyncMutations(targetKey string, limit int) ([]store.SyncMutation, error)
+	CountPendingProjectlessSyncMutations(targetKey string) (int, error)
 	CountPendingNonEnrolledSyncMutations(targetKey string) ([]store.PendingSyncMutationProjectCount, error)
 	AckSyncMutations(targetKey string, lastAckedSeq int64) error
 	AckSyncMutationSeqs(targetKey string, seqs []int64) error
@@ -99,6 +102,24 @@ type nonEnrolledPendingError struct {
 
 func (e *nonEnrolledPendingError) Error() string {
 	return nonEnrolledPendingMessage(e.counts)
+}
+
+type projectlessPendingError struct {
+	count int
+}
+
+func (e *projectlessPendingError) Error() string {
+	return projectlessPendingMessage(e.count)
+}
+
+type legacyUpgradePendingError struct {
+	project    string
+	reasonCode string
+	message    string
+}
+
+func (e *legacyUpgradePendingError) Error() string {
+	return e.message
 }
 
 // CloudTransport is the subset of remote.MutationTransport methods the manager needs.
@@ -411,9 +432,19 @@ func (m *Manager) cycle(ctx context.Context) {
 
 	// Push, then pull.
 	if err := m.push(ctx); err != nil {
+		var legacyUpgrade *legacyUpgradePendingError
+		if errors.As(err, &legacyUpgrade) {
+			m.recordBlocked(err.Error(), legacyUpgrade.reasonCode)
+			return
+		}
 		var blocked *nonEnrolledPendingError
 		if errors.As(err, &blocked) {
 			m.recordBlocked(err.Error(), constants.ReasonNonEnrolledPendingMutations)
+			return
+		}
+		var projectless *projectlessPendingError
+		if errors.As(err, &projectless) {
+			m.recordBlocked(err.Error(), store.UpgradeReasonBlockedLegacyMutationManual)
 			return
 		}
 		reasonCode := classifyTransportError(err)
@@ -481,6 +512,18 @@ func (m *Manager) push(ctx context.Context) error {
 
 	m.setPhase(PhasePushing)
 
+	if err := m.ensureLegacyUpgradeReady(); err != nil {
+		return err
+	}
+
+	projectlessCount, err := m.store.CountPendingProjectlessSyncMutations(m.cfg.TargetKey)
+	if err != nil {
+		return fmt.Errorf("count pending projectless mutations: %w", err)
+	}
+	if projectlessCount > 0 {
+		return &projectlessPendingError{count: projectlessCount}
+	}
+
 	pending, err := m.store.ListPendingSyncMutations(m.cfg.TargetKey, m.cfg.PushBatchSize)
 	if err != nil {
 		return fmt.Errorf("list pending: %w", err)
@@ -538,6 +581,53 @@ func (m *Manager) push(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (m *Manager) ensureLegacyUpgradeReady() error {
+	projects, err := m.store.ListEnrolledProjects()
+	if err != nil {
+		return fmt.Errorf("list enrolled projects for legacy upgrade preflight: %w", err)
+	}
+	for _, enrolled := range projects {
+		project := strings.TrimSpace(enrolled.Project)
+		if project == "" {
+			continue
+		}
+		report, err := m.store.DiagnoseCloudUpgradeLegacyMutations(project)
+		if err != nil {
+			return fmt.Errorf("diagnose legacy upgrade for project %q: %w", project, err)
+		}
+		if report.PendingProjectlessMutationCount > 0 {
+			message := fmt.Sprintf("legacy mutation payloads require manual action before autosync for project %q: %d pending sync mutation(s) have no project; inspect with `engram cloud upgrade doctor --project %s`", project, report.PendingProjectlessMutationCount, project)
+			return &legacyUpgradePendingError{project: project, reasonCode: store.UpgradeReasonBlockedLegacyMutationManual, message: message}
+		}
+		if report.BlockedCount > 0 {
+			first := firstBlockedLegacyUpgradeFinding(report)
+			message := fmt.Sprintf("legacy mutation payloads require manual action before autosync for project %q (seq=%d entity=%s op=%s): %s; inspect with `engram cloud upgrade doctor --project %s`", project, first.Seq, first.Entity, first.Op, first.Message, project)
+			return &legacyUpgradePendingError{project: project, reasonCode: store.UpgradeReasonBlockedLegacyMutationManual, message: message}
+		}
+		if report.SessionDirectoryBackfillSkipped > 0 {
+			message := fmt.Sprintf("legacy mutation payloads require manual action before autosync for project %q: %d session directory value(s) cannot be deterministically inferred; inspect with `engram cloud upgrade doctor --project %s`", project, report.SessionDirectoryBackfillSkipped, project)
+			return &legacyUpgradePendingError{project: project, reasonCode: store.UpgradeReasonBlockedLegacyMutationManual, message: message}
+		}
+		if report.RepairableCount > 0 || report.SessionDirectoryBackfillPlanned > 0 {
+			message := fmt.Sprintf("legacy mutation payloads require repair before autosync for project %q: run `engram cloud upgrade doctor --project %s` then `engram cloud upgrade repair --project %s --apply`", project, project, project)
+			return &legacyUpgradePendingError{project: project, reasonCode: store.UpgradeReasonRepairableLegacyMutationPayload, message: message}
+		}
+	}
+	return nil
+}
+
+func firstBlockedLegacyUpgradeFinding(report store.CloudUpgradeLegacyMutationReport) store.CloudUpgradeLegacyMutationFinding {
+	for _, finding := range report.Findings {
+		if !finding.Repairable {
+			return finding
+		}
+	}
+	if len(report.Findings) > 0 {
+		return report.Findings[0]
+	}
+	return store.CloudUpgradeLegacyMutationFinding{}
 }
 
 // ─── Pull ────────────────────────────────────────────────────────────────────
@@ -673,6 +763,10 @@ func nonEnrolledPendingMessage(counts []store.PendingSyncMutationProjectCount) s
 		parts = append(parts, fmt.Sprintf("%s=%d", count.Project, count.Count))
 	}
 	return fmt.Sprintf("pending cloud sync mutations are blocked because project(s) are not enrolled: %s. Run `engram cloud enroll <project>` for each intended project or review enrollment.", strings.Join(parts, ", "))
+}
+
+func projectlessPendingMessage(count int) string {
+	return fmt.Sprintf("legacy mutation payloads require manual action before autosync: %d pending sync mutation(s) have no project; inspect with `engram cloud upgrade doctor --project <project>`", count)
 }
 
 // computeBackoff returns exponential backoff with ±25% jitter.

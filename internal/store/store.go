@@ -1291,13 +1291,25 @@ func (s *Store) RepairCloudUpgrade(project string, apply bool) (CloudUpgradeRepa
 	// repairable subset first, then surface the residual blockers. Do not apply
 	// session directory backfills until all legacy blockers are clear.
 	appliedRepairs := false
-	if apply && legacyReport.BlockedCount > 0 && legacyReport.RepairableCount > 0 {
+	if apply && (legacyReport.BlockedCount > 0 || legacyReport.PendingProjectlessMutationCount > 0) && legacyReport.RepairableCount > 0 {
 		if err := s.applyCloudUpgradeRepairActions(project, cloudUpgradeSessionDirectoryBackfillPlan{}, true, false); err != nil {
 			return CloudUpgradeRepairReport{}, fmt.Errorf("apply cloud upgrade legacy mutation repairs: %w", err)
 		}
 		appliedRepairs = true
 	}
 
+	if legacyReport.PendingProjectlessMutationCount > 0 {
+		report := baseReport
+		report.Class = UpgradeRepairClassBlocked
+		report.ReasonCode = UpgradeReasonBlockedLegacyMutationManual
+		report.Applied = appliedRepairs
+		if appliedRepairs {
+			report.Message = fmt.Sprintf("applied %d repairable payload(s); %d pending sync mutation(s) have no project: manual-action-required: inspect with `engram cloud upgrade doctor --project %s`", legacyReport.RepairableCount, legacyReport.PendingProjectlessMutationCount, project)
+		} else {
+			report.Message = fmt.Sprintf("manual-action-required: %d pending sync mutation(s) have no project; inspect with `engram cloud upgrade doctor --project %s`", legacyReport.PendingProjectlessMutationCount, project)
+		}
+		return report, nil
+	}
 	if legacyReport.BlockedCount > 0 {
 		first := firstBlockedCloudUpgradeLegacyMutationFinding(legacyReport)
 		report := baseReport
@@ -1465,13 +1477,14 @@ func (s *Store) planSessionDirectoryBackfill(project string) (cloudUpgradeSessio
 	if project == "" {
 		return cloudUpgradeSessionDirectoryBackfillPlan{}, nil
 	}
+	sessionScopeWhere, sessionScopeArgs := projectScopedSessionWhere(project)
 
 	var emptyCount int
 	if err := s.db.QueryRow(`
 		SELECT COUNT(*)
 		FROM sessions
-		WHERE project = ? AND trim(ifnull(directory, '')) = ''
-	`, project).Scan(&emptyCount); err != nil {
+		WHERE `+sessionScopeWhere+` AND trim(ifnull(directory, '')) = ''
+	`, sessionScopeArgs...).Scan(&emptyCount); err != nil {
 		return cloudUpgradeSessionDirectoryBackfillPlan{}, err
 	}
 	if emptyCount == 0 {
@@ -1481,9 +1494,9 @@ func (s *Store) planSessionDirectoryBackfill(project string) (cloudUpgradeSessio
 	rows, err := s.queryItHook(s.db, `
 		SELECT DISTINCT trim(directory)
 		FROM sessions
-		WHERE project = ? AND trim(ifnull(directory, '')) <> ''
+		WHERE `+sessionScopeWhere+` AND trim(ifnull(directory, '')) <> ''
 		ORDER BY trim(directory) ASC
-	`, project)
+	`, sessionScopeArgs...)
 	if err != nil {
 		return cloudUpgradeSessionDirectoryBackfillPlan{}, err
 	}
@@ -1504,6 +1517,21 @@ func (s *Store) planSessionDirectoryBackfill(project string) (cloudUpgradeSessio
 		return cloudUpgradeSessionDirectoryBackfillPlan{SkippedCount: emptyCount}, nil
 	}
 	return cloudUpgradeSessionDirectoryBackfillPlan{Directory: candidates[0], PlannedCount: emptyCount}, nil
+}
+
+func projectScopedSessionWhere(project string) (string, []any) {
+	return `(
+			project = ?
+			OR id IN (
+				SELECT session_id FROM observations
+				 WHERE ifnull(project, '') = ?
+				    OR (ifnull(project, '') = '' AND session_id IN (SELECT id FROM sessions WHERE project = ?))
+				UNION
+				SELECT session_id FROM user_prompts
+				 WHERE ifnull(project, '') = ?
+				    OR (ifnull(project, '') = '' AND session_id IN (SELECT id FROM sessions WHERE project = ?))
+			)
+		)`, []any{project, project, project, project, project}
 }
 
 func (s *Store) listPendingProjectlessMutations() ([]SyncMutation, error) {
@@ -1536,11 +1564,13 @@ func (s *Store) applyCloudUpgradeRepairActions(project string, directoryPlan clo
 	}
 	return s.withTx(func(tx *sql.Tx) error {
 		if directoryPlan.PlannedCount > 0 {
+			sessionScopeWhere, sessionScopeArgs := projectScopedSessionWhere(project)
+			args := append([]any{directoryPlan.Directory}, sessionScopeArgs...)
 			_, err := s.execHook(tx, `
 				UPDATE sessions
 				SET directory = ?
-				WHERE project = ? AND trim(ifnull(directory, '')) = ''
-			`, directoryPlan.Directory, project)
+				WHERE `+sessionScopeWhere+` AND trim(ifnull(directory, '')) = ''
+			`, args...)
 			if err != nil {
 				return err
 			}
@@ -1606,6 +1636,26 @@ func (s *Store) evaluateCloudUpgradeLegacyMutations(project, plannedSessionDirec
 		}
 		return evaluations, nil
 	})
+}
+
+func (s *Store) sessionInProjectScopeTx(tx *sql.Tx, sessionID, project string) (bool, error) {
+	project, _ = NormalizeProject(project)
+	project = strings.TrimSpace(project)
+	sessionID = strings.TrimSpace(sessionID)
+	if project == "" || sessionID == "" {
+		return false, nil
+	}
+	sessionScopeWhere, sessionScopeArgs := projectScopedSessionWhere(project)
+	args := append([]any{sessionID}, sessionScopeArgs...)
+	var exists int
+	err := tx.QueryRow(`SELECT 1 FROM sessions WHERE id = ? AND `+sessionScopeWhere+` LIMIT 1`, args...).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Store) withReadTx(fn func(tx *sql.Tx) ([]cloudUpgradeLegacyMutationEvaluation, error)) ([]cloudUpgradeLegacyMutationEvaluation, error) {
@@ -1699,10 +1749,17 @@ func (s *Store) evaluateCloudUpgradeLegacyMutationTx(tx *sql.Tx, mutation SyncMu
 			return blocked(UpgradeReasonBlockedLegacyMutationManual, fmt.Sprintf("session entity_key %q does not match payload id %q", mutation.EntityKey, body.ID)), nil
 		}
 		if op == SyncOpUpsert && body.Directory == "" {
-			var sessionProject, directory string
-			err := tx.QueryRow(`SELECT ifnull(project, ''), ifnull(directory, '') FROM sessions WHERE id = ?`, body.ID).Scan(&sessionProject, &directory)
+			var directory string
+			err := tx.QueryRow(`SELECT ifnull(directory, '') FROM sessions WHERE id = ?`, body.ID).Scan(&directory)
 			if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(directory) == "" {
-				if err == nil && strings.TrimSpace(plannedSessionDirectory) != "" && strings.TrimSpace(sessionProject) == strings.TrimSpace(mutation.Project) {
+				inProjectScope := false
+				if err == nil && strings.TrimSpace(plannedSessionDirectory) != "" {
+					inProjectScope, err = s.sessionInProjectScopeTx(tx, body.ID, mutation.Project)
+					if err != nil {
+						return cloudUpgradeLegacyMutationEvaluation{}, err
+					}
+				}
+				if inProjectScope {
 					body.Directory = strings.TrimSpace(plannedSessionDirectory)
 					changed = true
 				} else {
@@ -3608,18 +3665,9 @@ func (s *Store) exportWithProjectScope(project string) (*ExportData, error) {
 	sessionQuery := "SELECT id, project, directory, started_at, ended_at, summary FROM sessions"
 	sessionArgs := []any{}
 	if project != "" {
-		sessionQuery += `
-			WHERE project = ?
-			   OR id IN (
-				SELECT session_id FROM observations
-				 WHERE ifnull(project, '') = ?
-				    OR (ifnull(project, '') = '' AND session_id IN (SELECT id FROM sessions WHERE project = ?))
-				UNION
-				SELECT session_id FROM user_prompts
-				 WHERE ifnull(project, '') = ?
-				    OR (ifnull(project, '') = '' AND session_id IN (SELECT id FROM sessions WHERE project = ?))
-			)`
-		sessionArgs = append(sessionArgs, project, project, project, project, project)
+		sessionScopeWhere, args := projectScopedSessionWhere(project)
+		sessionQuery += ` WHERE ` + sessionScopeWhere
+		sessionArgs = append(sessionArgs, args...)
 	}
 	sessionQuery += " ORDER BY started_at"
 
@@ -3834,8 +3882,8 @@ func (s *Store) ListPendingSyncMutations(targetKey string, limit int) ([]SyncMut
 	if limit <= 0 {
 		limit = 100
 	}
-	// Only return mutations for enrolled projects or empty-project (global) mutations.
-	// Empty-project mutations always sync regardless of enrollment.
+	// Only return mutations for enrolled projects or empty-project legacy mutations.
+	// Autosync blocks on empty-project mutations before transport push/ack.
 	rows, err := s.queryItHook(s.db, `
 		SELECT sm.seq, sm.target_key, sm.entity, sm.entity_key, sm.op, sm.payload, sm.source, sm.project, sm.occurred_at, sm.acked_at
 		FROM sync_mutations sm
@@ -3888,6 +3936,20 @@ func (s *Store) ListPendingSyncMutationsAfterSeq(targetKey string, afterSeq int6
 		mutations = append(mutations, mutation)
 	}
 	return mutations, rows.Err()
+}
+
+func (s *Store) CountPendingProjectlessSyncMutations(targetKey string) (int, error) {
+	targetKey = normalizeSyncTargetKey(targetKey)
+	var count int
+	if err := s.db.QueryRow(`
+		SELECT COUNT(*)
+		FROM sync_mutations
+		WHERE target_key = ?
+		  AND acked_at IS NULL
+		  AND trim(ifnull(project, '')) = ''`, targetKey).Scan(&count); err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
 func (s *Store) CountPendingNonEnrolledSyncMutations(targetKey string) ([]PendingSyncMutationProjectCount, error) {

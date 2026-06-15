@@ -526,7 +526,7 @@ func preflightCloudSyncLegacyMutations(s *store.Store, project, targetKey string
 }
 
 func cloudSyncLegacyMutationPreflightBlock(project string, report store.CloudUpgradeLegacyMutationReport) (string, string, bool) {
-	if report.BlockedCount == 0 && !legacyMutationReportHasRepairableWork(report) && report.SessionDirectoryBackfillSkipped == 0 {
+	if report.BlockedCount == 0 && !legacyMutationReportHasRepairableWork(report) && report.SessionDirectoryBackfillSkipped == 0 && report.PendingProjectlessMutationCount == 0 {
 		return "", "", false
 	}
 	reasonCode := store.UpgradeReasonRepairableLegacyMutationPayload
@@ -534,7 +534,13 @@ func cloudSyncLegacyMutationPreflightBlock(project string, report store.CloudUpg
 		"legacy mutation payloads require repair before cloud sync for project %q: run `engram cloud upgrade doctor --project %s` then `engram cloud upgrade repair --project %s --apply`",
 		project, project, project,
 	)
-	if report.BlockedCount > 0 {
+	if report.PendingProjectlessMutationCount > 0 {
+		reasonCode = store.UpgradeReasonBlockedLegacyMutationManual
+		message = fmt.Sprintf(
+			"legacy mutation payloads require manual action before cloud sync for project %q: %d pending sync mutation(s) have no project; inspect with `engram cloud upgrade doctor --project %s`",
+			project, report.PendingProjectlessMutationCount, project,
+		)
+	} else if report.BlockedCount > 0 {
 		reasonCode = store.UpgradeReasonBlockedLegacyMutationManual
 		first := firstBlockedLegacyMutationFinding(report)
 		message = fmt.Sprintf(

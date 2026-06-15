@@ -1024,6 +1024,54 @@ func TestCmdCloudUpgradeReportsProjectlessAndDirectoryBackfill(t *testing.T) {
 		if !strings.Contains(stdout, "pending_projectless_mutations: 1") {
 			t.Fatalf("expected projectless mutation count in doctor output, got %q", stdout)
 		}
+		if !strings.Contains(stdout, "status: blocked") ||
+			!strings.Contains(stdout, "class: blocked") ||
+			!strings.Contains(stdout, "reason_code: upgrade_blocked_legacy_mutation_manual") ||
+			!strings.Contains(stdout, "manual-action-required") {
+			t.Fatalf("expected projectless-only doctor output to block manual action, got %q", stdout)
+		}
+
+		bootstrapCalled := false
+		oldBootstrap := runUpgradeBootstrap
+		runUpgradeBootstrap = func(_ *store.Store, _ string, _ *cloudConfig) (*engramsync.UpgradeBootstrapResult, error) {
+			bootstrapCalled = true
+			return &engramsync.UpgradeBootstrapResult{Project: "proj-projectless", Stage: store.UpgradeStageBootstrapVerified}, nil
+		}
+		t.Cleanup(func() { runUpgradeBootstrap = oldBootstrap })
+
+		withArgs(t, "engram", "cloud", "upgrade", "bootstrap", "--project", "proj-projectless")
+		_, bootstrapStderr, bootstrapRecovered := captureOutputAndRecover(t, func() { cmdCloud(cfg) })
+		if _, ok := bootstrapRecovered.(exitCode); !ok {
+			t.Fatalf("expected bootstrap preflight to fail loudly, got %v", bootstrapRecovered)
+		}
+		if bootstrapCalled {
+			t.Fatal("bootstrap preflight must block projectless-only mutations before running bootstrap orchestration")
+		}
+		if !strings.Contains(bootstrapStderr, "pending sync mutation(s) have no project") ||
+			!strings.Contains(bootstrapStderr, "engram cloud upgrade doctor --project proj-projectless") {
+			t.Fatalf("expected projectless manual guidance before bootstrap, got %q", bootstrapStderr)
+		}
+
+		exportCalled := false
+		oldSyncExport := syncExport
+		syncExport = func(_ *engramsync.Syncer, _, _ string) (*engramsync.SyncResult, error) {
+			exportCalled = true
+			return &engramsync.SyncResult{}, nil
+		}
+		t.Cleanup(func() { syncExport = oldSyncExport })
+
+		withArgs(t, "engram", "sync", "--cloud", "--project", "proj-projectless")
+		_, syncStderr, syncRecovered := captureOutputAndRecover(t, func() { cmdSync(cfg) })
+		if _, ok := syncRecovered.(exitCode); !ok {
+			t.Fatalf("expected cloud sync preflight to fail loudly, got %v", syncRecovered)
+		}
+		if exportCalled {
+			t.Fatal("cloud sync must block projectless-only mutations before export")
+		}
+		if !strings.Contains(syncStderr, "pending sync mutation(s) have no project") ||
+			!strings.Contains(syncStderr, "engram cloud upgrade doctor --project proj-projectless") {
+			t.Fatalf("expected projectless manual guidance before sync, got %q", syncStderr)
+		}
 	})
 
 	t.Run("repair dry-run reports session directory backfill", func(t *testing.T) {
@@ -1192,6 +1240,50 @@ func TestLegacyMutationGatesBlockSkippedOnlyDirectoryBackfill(t *testing.T) {
 		!strings.Contains(message, "legacy mutation payloads require manual action before cloud sync") ||
 		!strings.Contains(message, "cannot be deterministically inferred") {
 		t.Fatalf("expected skipped-only sync preflight to require manual action, blocked=%t reason=%q message=%q", blocked, reasonCode, message)
+	}
+}
+
+func TestLegacyMutationGatesBlockProjectlessOnlyPendingMutations(t *testing.T) {
+	report := store.CloudUpgradeLegacyMutationReport{PendingProjectlessMutationCount: 1}
+
+	doctorReport := applyLegacyMutationUpgradeDiagnosis("proj-projectless", engramsync.UpgradeDiagnosisReport{Status: engramsync.UpgradeStatusReady}, report)
+	if doctorReport.Status != engramsync.UpgradeStatusBlocked ||
+		doctorReport.Class != engramsync.UpgradeReasonClassBlocked ||
+		doctorReport.Code != store.UpgradeReasonBlockedLegacyMutationManual ||
+		!strings.Contains(doctorReport.Message, "manual-action-required") ||
+		!strings.Contains(doctorReport.Message, "pending sync mutation(s) have no project") {
+		t.Fatalf("expected projectless-only doctor gate to require manual action, got %+v", doctorReport)
+	}
+
+	bootstrapErr := legacyMutationBootstrapPreflightError("proj-projectless", report)
+	if bootstrapErr == nil ||
+		!strings.Contains(bootstrapErr.Error(), "legacy mutation payloads require manual action before bootstrap") ||
+		!strings.Contains(bootstrapErr.Error(), "pending sync mutation(s) have no project") ||
+		!strings.Contains(bootstrapErr.Error(), "engram cloud upgrade doctor --project proj-projectless") {
+		t.Fatalf("expected projectless-only bootstrap gate to require manual action, got %v", bootstrapErr)
+	}
+
+	reasonCode, message, blocked := cloudSyncLegacyMutationPreflightBlock("proj-projectless", report)
+	if !blocked || reasonCode != store.UpgradeReasonBlockedLegacyMutationManual ||
+		!strings.Contains(message, "legacy mutation payloads require manual action before cloud sync") ||
+		!strings.Contains(message, "pending sync mutation(s) have no project") ||
+		!strings.Contains(message, "engram cloud upgrade doctor --project proj-projectless") {
+		t.Fatalf("expected projectless-only sync preflight to require manual action, blocked=%t reason=%q message=%q", blocked, reasonCode, message)
+	}
+}
+
+func TestCloudSyncLegacyMutationPreflightPrioritizesProjectlessManualReview(t *testing.T) {
+	report := store.CloudUpgradeLegacyMutationReport{
+		PendingProjectlessMutationCount: 1,
+		RepairableCount:                 2,
+		SessionDirectoryBackfillPlanned: 1,
+	}
+
+	reasonCode, message, blocked := cloudSyncLegacyMutationPreflightBlock("proj-projectless", report)
+	if !blocked || reasonCode != store.UpgradeReasonBlockedLegacyMutationManual ||
+		!strings.Contains(message, "pending sync mutation(s) have no project") ||
+		strings.Contains(message, "run `engram cloud upgrade repair") {
+		t.Fatalf("expected projectless manual review to take priority, blocked=%t reason=%q message=%q", blocked, reasonCode, message)
 	}
 }
 

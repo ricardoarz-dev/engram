@@ -149,7 +149,7 @@ tools/repair-missing-session-directory.sh --apply --interactive --fix-exported <
 engram sync --cloud --project <project>
 ```
 
-`--fix-exported` repairs local exported `sessions[].directory` and `observations[]` required fields that can still break the final push after `doctor` reports ready. For sequential legacy `sync_mutations` blockers, use `tools/repair-missing-session-directory.sh --apply --interactive --all <project>`.
+`--fix-exported` repairs local exported `sessions[].directory` and `observations[]` required fields that can still break the final push after `doctor` reports ready. For sequential legacy `sync_mutations` blockers, run native `doctor`/`repair` first; use `tools/repair-missing-session-directory.sh --apply --interactive --all <project>` only as the fallback called out by troubleshooting.
 
 **After upgrading `engram` while an MCP client is already running:**
 

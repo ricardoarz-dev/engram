@@ -302,8 +302,20 @@ func (s *autosyncFakeStore) ListPendingSyncMutations(_ string, limit int) ([]sto
 	return result, nil
 }
 
+func (s *autosyncFakeStore) ListEnrolledProjects() ([]store.EnrolledProject, error) {
+	return []store.EnrolledProject{{Project: "e2e-test"}}, nil
+}
+
+func (s *autosyncFakeStore) DiagnoseCloudUpgradeLegacyMutations(project string) (store.CloudUpgradeLegacyMutationReport, error) {
+	return store.CloudUpgradeLegacyMutationReport{Project: project}, nil
+}
+
 func (s *autosyncFakeStore) CountPendingNonEnrolledSyncMutations(_ string) ([]store.PendingSyncMutationProjectCount, error) {
 	return nil, nil
+}
+
+func (s *autosyncFakeStore) CountPendingProjectlessSyncMutations(_ string) (int, error) {
+	return 0, nil
 }
 
 func (s *autosyncFakeStore) AckSyncMutations(_ string, _ int64) error { return nil }

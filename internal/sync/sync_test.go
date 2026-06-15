@@ -1827,6 +1827,142 @@ func TestCloudSyncPreflightBlocksUnenrolledBeforeTransport(t *testing.T) {
 	}
 }
 
+func TestCloudExportPreflightBlocksProjectlessPendingMutationsBeforeTransport(t *testing.T) {
+	s := newTestStore(t)
+	seedStoreForSync(t, s)
+	if err := s.EnrollProject("proj-a"); err != nil {
+		t.Fatalf("enroll project: %v", err)
+	}
+	if err := s.CreateSession("projectless-pending-s1", "", "/tmp/projectless-pending"); err != nil {
+		t.Fatalf("create projectless session mutation: %v", err)
+	}
+
+	transport := newFakeCloudTransport()
+	sy := NewCloudWithTransport(s, transport, "proj-a")
+
+	if _, err := sy.Export("alice", "proj-a"); err == nil ||
+		!strings.Contains(err.Error(), "upgrade_blocked_legacy_mutation_manual") ||
+		!strings.Contains(err.Error(), "pending sync mutation(s) have no project") {
+		t.Fatalf("expected projectless mutation preflight error, got %v", err)
+	}
+
+	if transport.readManifestCalls != 0 || transport.writeChunkCalls != 0 {
+		t.Fatalf("expected no transport calls before preflight passes, got readManifest=%d writeChunk=%d", transport.readManifestCalls, transport.writeChunkCalls)
+	}
+
+	pending, err := s.ListPendingSyncMutations(store.DefaultSyncTargetKey, 100)
+	if err != nil {
+		t.Fatalf("list pending mutations: %v", err)
+	}
+	foundProjectless := false
+	for _, mutation := range pending {
+		if mutation.EntityKey == "projectless-pending-s1" && strings.TrimSpace(mutation.Project) == "" {
+			foundProjectless = true
+		}
+	}
+	if !foundProjectless {
+		t.Fatalf("projectless mutation must remain pending/report-only, got %+v", pending)
+	}
+
+	state, err := s.GetSyncState("cloud:proj-a")
+	if err != nil {
+		t.Fatalf("get sync state: %v", err)
+	}
+	if state.ReasonCode == nil || *state.ReasonCode != store.UpgradeReasonBlockedLegacyMutationManual {
+		t.Fatalf("expected reason_code %s, got %v", store.UpgradeReasonBlockedLegacyMutationManual, state.ReasonCode)
+	}
+}
+
+func TestCloudExportPreflightBlocksRepairableLegacyMutationsBeforeTransport(t *testing.T) {
+	s := newTestStore(t)
+	seedStoreForSync(t, s)
+	if err := s.EnrollProject("proj-a"); err != nil {
+		t.Fatalf("enroll project: %v", err)
+	}
+	if err := s.CreateSession("repairable-legacy-s1", "proj-a", ""); err != nil {
+		t.Fatalf("create repairable legacy session mutation: %v", err)
+	}
+
+	transport := newFakeCloudTransport()
+	sy := NewCloudWithTransport(s, transport, "proj-a")
+
+	if _, err := sy.Export("alice", "proj-a"); err == nil ||
+		!strings.Contains(err.Error(), store.UpgradeReasonRepairableLegacyMutationPayload) ||
+		!strings.Contains(err.Error(), "legacy mutation payloads require repair before cloud sync") {
+		t.Fatalf("expected repairable legacy mutation preflight error, got %v", err)
+	}
+
+	if transport.readManifestCalls != 0 || transport.writeChunkCalls != 0 {
+		t.Fatalf("expected no transport calls before preflight passes, got readManifest=%d writeChunk=%d", transport.readManifestCalls, transport.writeChunkCalls)
+	}
+
+	state, err := s.GetSyncState("cloud:proj-a")
+	if err != nil {
+		t.Fatalf("get sync state: %v", err)
+	}
+	if state.ReasonCode == nil || *state.ReasonCode != store.UpgradeReasonRepairableLegacyMutationPayload {
+		t.Fatalf("expected reason_code %s, got %v", store.UpgradeReasonRepairableLegacyMutationPayload, state.ReasonCode)
+	}
+}
+
+func TestCloudExportLegacyMutationPreflightBlockCoversDiagnosisStates(t *testing.T) {
+	tests := []struct {
+		name       string
+		report     store.CloudUpgradeLegacyMutationReport
+		wantReason string
+		wantText   string
+	}{
+		{
+			name: "projectless pending takes manual priority",
+			report: store.CloudUpgradeLegacyMutationReport{
+				PendingProjectlessMutationCount: 1,
+				RepairableCount:                 1,
+				SessionDirectoryBackfillPlanned: 1,
+			},
+			wantReason: store.UpgradeReasonBlockedLegacyMutationManual,
+			wantText:   "pending sync mutation(s) have no project",
+		},
+		{
+			name: "blocked legacy mutation",
+			report: store.CloudUpgradeLegacyMutationReport{
+				BlockedCount: 1,
+				Findings: []store.CloudUpgradeLegacyMutationFinding{{
+					Seq: 7, Entity: store.SyncEntitySession, Op: store.SyncOpUpsert, Message: "manual review required",
+				}},
+			},
+			wantReason: store.UpgradeReasonBlockedLegacyMutationManual,
+			wantText:   "manual review required",
+		},
+		{
+			name:       "skipped directory backfill",
+			report:     store.CloudUpgradeLegacyMutationReport{SessionDirectoryBackfillSkipped: 1},
+			wantReason: store.UpgradeReasonBlockedLegacyMutationManual,
+			wantText:   "cannot be deterministically inferred",
+		},
+		{
+			name:       "repairable legacy mutation",
+			report:     store.CloudUpgradeLegacyMutationReport{RepairableCount: 1},
+			wantReason: store.UpgradeReasonRepairableLegacyMutationPayload,
+			wantText:   "require repair before cloud sync",
+		},
+		{
+			name:       "planned directory backfill",
+			report:     store.CloudUpgradeLegacyMutationReport{SessionDirectoryBackfillPlanned: 1},
+			wantReason: store.UpgradeReasonRepairableLegacyMutationPayload,
+			wantText:   "require repair before cloud sync",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reason, message, blocked := cloudExportLegacyMutationPreflightBlock("proj-a", tt.report)
+			if !blocked || reason != tt.wantReason || !strings.Contains(message, tt.wantText) {
+				t.Fatalf("unexpected preflight block: blocked=%t reason=%q message=%q", blocked, reason, message)
+			}
+		})
+	}
+}
+
 func TestCloudSyncPreflightRequiresExplicitProjectScope(t *testing.T) {
 	s := newTestStore(t)
 	sy := NewCloudWithTransport(s, newFakeCloudTransport(), "")

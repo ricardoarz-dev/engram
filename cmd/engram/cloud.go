@@ -483,6 +483,9 @@ func legacyMutationBootstrapPreflightError(project string, report store.CloudUpg
 	if report.SessionDirectoryBackfillSkipped > 0 {
 		return fmt.Errorf("legacy mutation payloads require manual action before bootstrap: project %q has %d session directory value(s) that cannot be deterministically inferred", project, report.SessionDirectoryBackfillSkipped)
 	}
+	if report.PendingProjectlessMutationCount > 0 {
+		return fmt.Errorf("legacy mutation payloads require manual action before bootstrap: %d pending sync mutation(s) have no project; inspect with `engram cloud upgrade doctor --project %s`", report.PendingProjectlessMutationCount, project)
+	}
 	if legacyMutationReportHasRepairableWork(report) {
 		return fmt.Errorf("legacy mutation payloads require repair before bootstrap: run `engram cloud upgrade repair --project %s --apply`", project)
 	}
@@ -505,6 +508,14 @@ func applyLegacyMutationUpgradeDiagnosis(project string, report engramsync.Upgra
 			Class:   engramsync.UpgradeReasonClassBlocked,
 			Code:    store.UpgradeReasonBlockedLegacyMutationManual,
 			Message: fmt.Sprintf("manual-action-required: project %q has %d session directory value(s) that cannot be deterministically inferred", project, legacyReport.SessionDirectoryBackfillSkipped),
+		}
+	}
+	if legacyReport.PendingProjectlessMutationCount > 0 {
+		return engramsync.UpgradeDiagnosisReport{
+			Status:  engramsync.UpgradeStatusBlocked,
+			Class:   engramsync.UpgradeReasonClassBlocked,
+			Code:    store.UpgradeReasonBlockedLegacyMutationManual,
+			Message: fmt.Sprintf("manual-action-required: %d pending sync mutation(s) have no project; manual review required", legacyReport.PendingProjectlessMutationCount),
 		}
 	}
 	if legacyMutationReportHasRepairableWork(legacyReport) {

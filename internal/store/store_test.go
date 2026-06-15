@@ -2079,6 +2079,115 @@ func TestUpgradeRepairDryRunAndApply(t *testing.T) {
 		}
 	})
 
+	t.Run("apply backfills exported project sessions referenced by observations", func(t *testing.T) {
+		s := newTestStore(t)
+		if _, err := s.execHook(s.db, `INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "dir-export-empty", "", ""); err != nil {
+			t.Fatalf("insert referenced empty directory session: %v", err)
+		}
+		if _, err := s.execHook(s.db, `INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "dir-export-canonical", "dir-export", "/tmp/dir-export"); err != nil {
+			t.Fatalf("insert canonical directory session: %v", err)
+		}
+		if _, err := s.execHook(s.db, `INSERT INTO observations (sync_id, session_id, type, title, content, project, scope) VALUES (?, ?, ?, ?, ?, ?, ?)`, "obs-dir-export", "dir-export-empty", "decision", "t", "c", "dir-export", "project"); err != nil {
+			t.Fatalf("insert project observation for referenced session: %v", err)
+		}
+		if err := s.EnrollProject("dir-export"); err != nil {
+			t.Fatalf("enroll project: %v", err)
+		}
+
+		exported, err := s.ExportProject("dir-export")
+		if err != nil {
+			t.Fatalf("export project: %v", err)
+		}
+		foundReferencedSession := false
+		for _, session := range exported.Sessions {
+			if session.ID == "dir-export-empty" {
+				foundReferencedSession = true
+				break
+			}
+		}
+		if !foundReferencedSession {
+			t.Fatal("expected project export to include session referenced by project-owned observation")
+		}
+
+		diagnosis, err := s.DiagnoseCloudUpgradeLegacyMutations("dir-export")
+		if err != nil {
+			t.Fatalf("diagnose directory backfill: %v", err)
+		}
+		if diagnosis.SessionDirectoryBackfillPlanned != 1 || diagnosis.SessionDirectoryBackfillSkipped != 0 {
+			t.Fatalf("expected referenced exported session in backfill plan, got %+v", diagnosis)
+		}
+
+		report, err := s.RepairCloudUpgrade("dir-export", true)
+		if err != nil {
+			t.Fatalf("apply directory backfill: %v", err)
+		}
+		if !report.Applied || report.SessionDirectoryBackfillApplied != 1 {
+			t.Fatalf("expected applied directory backfill for referenced exported session, got %+v", report)
+		}
+		if got := scalarString(t, s, `SELECT directory FROM sessions WHERE id = 'dir-export-empty'`); got != "/tmp/dir-export" {
+			t.Fatalf("expected referenced exported session directory backfilled, got %q", got)
+		}
+	})
+
+	t.Run("diagnosis infers planned directory for exported projectless session mutation", func(t *testing.T) {
+		s := newTestStore(t)
+		if _, err := s.execHook(s.db, `INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "dir-export-mut-empty", "", ""); err != nil {
+			t.Fatalf("insert referenced empty directory session: %v", err)
+		}
+		if _, err := s.execHook(s.db, `INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "dir-export-mut-canonical", "dir-export-mut", "/tmp/dir-export-mut"); err != nil {
+			t.Fatalf("insert canonical directory session: %v", err)
+		}
+		if _, err := s.execHook(s.db, `INSERT INTO observations (sync_id, session_id, type, title, content, project, scope) VALUES (?, ?, ?, ?, ?, ?, ?)`, "obs-dir-export-mut", "dir-export-mut-empty", "decision", "t", "c", "dir-export-mut", "project"); err != nil {
+			t.Fatalf("insert project observation for referenced session: %v", err)
+		}
+		if err := s.EnrollProject("dir-export-mut"); err != nil {
+			t.Fatalf("enroll project: %v", err)
+		}
+		if _, err := s.execHook(s.db,
+			`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			DefaultSyncTargetKey,
+			SyncEntitySession,
+			"dir-export-mut-empty",
+			SyncOpUpsert,
+			`{"id":"dir-export-mut-empty","project":"dir-export-mut"}`,
+			SyncSourceLocal,
+			"dir-export-mut",
+		); err != nil {
+			t.Fatalf("insert legacy session mutation: %v", err)
+		}
+
+		diagnosis, err := s.DiagnoseCloudUpgradeLegacyMutations("dir-export-mut")
+		if err != nil {
+			t.Fatalf("diagnose directory backfill: %v", err)
+		}
+		if diagnosis.BlockedCount != 0 || diagnosis.RepairableCount != 1 || diagnosis.SessionDirectoryBackfillPlanned != 1 {
+			t.Fatalf("expected project-scoped exported session mutation to be repairable, got %+v", diagnosis)
+		}
+
+		report, err := s.RepairCloudUpgrade("dir-export-mut", true)
+		if err != nil {
+			t.Fatalf("apply directory backfill: %v", err)
+		}
+		if !report.Applied || report.SessionDirectoryBackfillApplied != 1 {
+			t.Fatalf("expected applied directory backfill for referenced exported session, got %+v", report)
+		}
+		if got := scalarString(t, s, `SELECT directory FROM sessions WHERE id = 'dir-export-mut-empty'`); got != "/tmp/dir-export-mut" {
+			t.Fatalf("expected referenced exported session directory backfilled, got %q", got)
+		}
+
+		var repairedPayload string
+		if err := s.db.QueryRow(`SELECT payload FROM sync_mutations WHERE entity = ? AND entity_key = ? ORDER BY seq DESC LIMIT 1`, SyncEntitySession, "dir-export-mut-empty").Scan(&repairedPayload); err != nil {
+			t.Fatalf("load repaired payload: %v", err)
+		}
+		var repaired syncSessionPayload
+		if err := decodeSyncPayload([]byte(repairedPayload), &repaired); err != nil {
+			t.Fatalf("decode repaired session payload: %v", err)
+		}
+		if repaired.Directory != "/tmp/dir-export-mut" {
+			t.Fatalf("expected repaired payload directory, got %+v", repaired)
+		}
+	})
+
 	t.Run("apply does not backfill session directory when later legacy diagnosis is blocked", func(t *testing.T) {
 		s := newTestStore(t)
 		if err := s.EnrollProject("dir-blocked"); err != nil {
@@ -2145,7 +2254,7 @@ func TestUpgradeRepairDryRunAndApply(t *testing.T) {
 		}
 	})
 
-	t.Run("projectless pending mutations are reported but not repaired", func(t *testing.T) {
+	t.Run("projectless pending mutations block repair without mutation", func(t *testing.T) {
 		s := newTestStore(t)
 		if err := s.EnrollProject("projectless-report"); err != nil {
 			t.Fatalf("enroll project: %v", err)
@@ -2170,15 +2279,20 @@ func TestUpgradeRepairDryRunAndApply(t *testing.T) {
 			t.Fatalf("expected separate projectless report only, got %+v", diagnosis)
 		}
 
-		report, err := s.RepairCloudUpgrade("projectless-report", true)
-		if err != nil {
-			t.Fatalf("repair with projectless mutation: %v", err)
-		}
-		if report.PendingProjectlessMutationCount != 1 || report.Applied {
-			t.Fatalf("expected projectless reporting without apply, got %+v", report)
-		}
-		if got := scalarInt(t, s, `SELECT COUNT(*) FROM sync_mutations WHERE project = '' AND acked_at IS NULL`); got != 1 {
-			t.Fatalf("projectless mutation must remain pending, got %d", got)
+		for _, apply := range []bool{false, true} {
+			report, err := s.RepairCloudUpgrade("projectless-report", apply)
+			if err != nil {
+				t.Fatalf("repair with projectless mutation apply=%t: %v", apply, err)
+			}
+			if report.Class != UpgradeRepairClassBlocked || report.ReasonCode != UpgradeReasonBlockedLegacyMutationManual || report.PendingProjectlessMutationCount != 1 || report.Applied {
+				t.Fatalf("expected projectless blocked report without apply for apply=%t, got %+v", apply, report)
+			}
+			if !strings.Contains(report.Message, "manual-action-required") || !strings.Contains(report.Message, "engram cloud upgrade doctor --project projectless-report") {
+				t.Fatalf("expected manual doctor guidance for apply=%t, got %q", apply, report.Message)
+			}
+			if got := scalarInt(t, s, `SELECT COUNT(*) FROM sync_mutations WHERE project = '' AND acked_at IS NULL`); got != 1 {
+				t.Fatalf("projectless mutation must remain pending for apply=%t, got %d", apply, got)
+			}
 		}
 	})
 
@@ -5922,6 +6036,44 @@ func TestCountPendingNonEnrolledSyncMutations(t *testing.T) {
 		if counts[i] != want[i] {
 			t.Fatalf("count[%d]: expected %#v, got %#v", i, want[i], counts[i])
 		}
+	}
+}
+
+func TestCountPendingProjectlessSyncMutations(t *testing.T) {
+	s := newTestStore(t)
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO sync_state (target_key, lifecycle, updated_at) VALUES (?, 'idle', datetime('now'))`, "cloud:other"); err != nil {
+		t.Fatalf("insert other sync state: %v", err)
+	}
+
+	rows := []struct {
+		name      string
+		targetKey string
+		project   string
+		acked     bool
+	}{
+		{name: "empty project", targetKey: DefaultSyncTargetKey, project: ""},
+		{name: "whitespace project", targetKey: DefaultSyncTargetKey, project: "  "},
+		{name: "normal project", targetKey: DefaultSyncTargetKey, project: "alpha"},
+		{name: "acked projectless", targetKey: DefaultSyncTargetKey, project: "", acked: true},
+		{name: "other target projectless", targetKey: "cloud:other", project: ""},
+	}
+	for _, row := range rows {
+		query := `INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, ?)`
+		args := []any{row.targetKey, SyncEntityObservation, row.name, SyncOpUpsert, `{}`, SyncSourceLocal, row.project}
+		if row.acked {
+			query = `INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project, acked_at) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+		}
+		if _, err := s.db.Exec(query, args...); err != nil {
+			t.Fatalf("insert %s: %v", row.name, err)
+		}
+	}
+
+	count, err := s.CountPendingProjectlessSyncMutations(DefaultSyncTargetKey)
+	if err != nil {
+		t.Fatalf("count pending projectless: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("expected 2 pending projectless mutations, got %d", count)
 	}
 }
 
