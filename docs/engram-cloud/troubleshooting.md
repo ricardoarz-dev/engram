@@ -106,9 +106,22 @@ write chunk: cloud: push chunk ...: status 400: invalid push payload: observatio
 
 It means a historical `session` mutation in `sync_mutations` is missing `directory`, a local `sessions` row included in the project export still has an empty/null `directory`, a local `observations` row included in the project export is missing a cloud-push required field, or a historical `observation` mutation is missing one of the required upsert fields: `sync_id`, `session_id`, `type`, `title`, `content`, or `scope`. Newer Engram versions write these fields correctly, but old journal rows, local session rows, or exported local observation rows may still need repair before first cloud upload.
 
-### Safe path: helper script
+### Safe path: native repair first
 
-Engram includes a temporary rescue helper. Despite the historical file name, it repairs missing session directories in both `sync_mutations` payloads and local `sessions.directory` rows, missing observation payload fields, and exported local `observations` rows whose required cloud-push fields are empty:
+Start with the built-in upgrade repair flow. It is local-only, dry-runs by default, and repairs deterministic legacy `sessions.directory` gaps before patching matching session mutation payloads. It also reports projectless pending mutations (`project=""`) instead of letting project-scoped sync hide them:
+
+```bash
+engram cloud upgrade doctor --project <project>
+engram cloud upgrade repair --project <project> --dry-run
+engram cloud upgrade repair --project <project> --apply
+engram sync --cloud --project <project>
+```
+
+If `doctor` or `repair --dry-run` reports `session_directory_backfill_skipped`, the local sessions do not have exactly one deterministic directory candidate. Fix the ambiguous local state manually before applying repair. Projectless pending mutations are report-only and also require manual review.
+
+### Fallback path: helper script
+
+Engram also includes a temporary rescue helper for cases the native repair flow cannot infer. Despite the historical file name, it repairs missing session directories in both `sync_mutations` payloads and local `sessions.directory` rows, missing observation payload fields, and exported local `observations` rows whose required cloud-push fields are empty:
 
 ```bash
 tools/repair-missing-session-directory.sh <project>
