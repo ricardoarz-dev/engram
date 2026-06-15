@@ -526,7 +526,7 @@ func preflightCloudSyncLegacyMutations(s *store.Store, project, targetKey string
 }
 
 func cloudSyncLegacyMutationPreflightBlock(project string, report store.CloudUpgradeLegacyMutationReport) (string, string, bool) {
-	if report.BlockedCount == 0 && report.RepairableCount == 0 && report.SessionDirectoryBackfillSkipped == 0 {
+	if report.BlockedCount == 0 && !legacyMutationReportHasRepairableWork(report) && report.SessionDirectoryBackfillSkipped == 0 {
 		return "", "", false
 	}
 	reasonCode := store.UpgradeReasonRepairableLegacyMutationPayload

@@ -1195,6 +1195,38 @@ func TestLegacyMutationGatesBlockSkippedOnlyDirectoryBackfill(t *testing.T) {
 	}
 }
 
+func TestLegacyMutationGatesBlockPlannedOnlyDirectoryBackfill(t *testing.T) {
+	report := store.CloudUpgradeLegacyMutationReport{
+		BlockedCount:                    0,
+		RepairableCount:                 0,
+		SessionDirectoryBackfillPlanned: 1,
+		SessionDirectoryBackfillSkipped: 0,
+	}
+
+	doctorReport := applyLegacyMutationUpgradeDiagnosis("proj-dir-planned", engramsync.UpgradeDiagnosisReport{Status: engramsync.UpgradeStatusReady}, report)
+	if doctorReport.Status != engramsync.UpgradeStatusBlocked ||
+		doctorReport.Class != engramsync.UpgradeReasonClassRepairable ||
+		doctorReport.Code != store.UpgradeReasonRepairableLegacyMutationPayload ||
+		!strings.Contains(doctorReport.Message, "session directory value(s) that can be backfilled") ||
+		!strings.Contains(doctorReport.Message, "engram cloud upgrade repair --project proj-dir-planned --apply") {
+		t.Fatalf("expected planned-only doctor gate to require repair, got %+v", doctorReport)
+	}
+
+	bootstrapErr := legacyMutationBootstrapPreflightError("proj-dir-planned", report)
+	if bootstrapErr == nil ||
+		!strings.Contains(bootstrapErr.Error(), "legacy mutation payloads require repair before bootstrap") ||
+		!strings.Contains(bootstrapErr.Error(), "engram cloud upgrade repair --project proj-dir-planned --apply") {
+		t.Fatalf("expected planned-only bootstrap gate to require repair, got %v", bootstrapErr)
+	}
+
+	reasonCode, message, blocked := cloudSyncLegacyMutationPreflightBlock("proj-dir-planned", report)
+	if !blocked || reasonCode != store.UpgradeReasonRepairableLegacyMutationPayload ||
+		!strings.Contains(message, "legacy mutation payloads require repair before cloud sync") ||
+		!strings.Contains(message, "engram cloud upgrade repair --project proj-dir-planned --apply") {
+		t.Fatalf("expected planned-only sync preflight to require repair, blocked=%t reason=%q message=%q", blocked, reasonCode, message)
+	}
+}
+
 func TestCmdSyncCloudPreflightsLegacyMutationPayloads(t *testing.T) {
 	stubExitWithPanic(t)
 	stubRuntimeHooks(t)
