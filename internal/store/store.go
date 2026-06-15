@@ -1286,25 +1286,12 @@ func (s *Store) RepairCloudUpgrade(project string, apply bool) (CloudUpgradeRepa
 		LegacyMutationBlockedCount:      legacyReport.BlockedCount,
 		PendingProjectlessMutationCount: legacyReport.PendingProjectlessMutationCount,
 	}
-	// When both repairable and blocked mutations coexist we must not hold the
-	// entire repair pass hostage to the non-repairable entries. Apply the
-	// repairable subset first, then surface the residual blockers. Do not apply
-	// session directory backfills until all legacy blockers are clear.
-	appliedRepairs := false
-	if apply && (legacyReport.BlockedCount > 0 || legacyReport.PendingProjectlessMutationCount > 0) && legacyReport.RepairableCount > 0 {
-		if err := s.applyCloudUpgradeRepairActions(project, cloudUpgradeSessionDirectoryBackfillPlan{}, true, false); err != nil {
-			return CloudUpgradeRepairReport{}, fmt.Errorf("apply cloud upgrade legacy mutation repairs: %w", err)
-		}
-		appliedRepairs = true
-	}
-
 	if legacyReport.PendingProjectlessMutationCount > 0 {
 		report := baseReport
 		report.Class = UpgradeRepairClassBlocked
 		report.ReasonCode = UpgradeReasonBlockedLegacyMutationManual
-		report.Applied = appliedRepairs
-		if appliedRepairs {
-			report.Message = fmt.Sprintf("applied %d repairable payload(s); %d pending sync mutation(s) have no project: manual-action-required: inspect with `engram cloud upgrade doctor --project %s`", legacyReport.RepairableCount, legacyReport.PendingProjectlessMutationCount, project)
+		if legacyReport.RepairableCount > 0 {
+			report.Message = fmt.Sprintf("%d repairable payload(s) would apply; %d pending sync mutation(s) have no project: manual-action-required: inspect with `engram cloud upgrade doctor --project %s`", legacyReport.RepairableCount, legacyReport.PendingProjectlessMutationCount, project)
 		} else {
 			report.Message = fmt.Sprintf("manual-action-required: %d pending sync mutation(s) have no project; inspect with `engram cloud upgrade doctor --project %s`", legacyReport.PendingProjectlessMutationCount, project)
 		}
@@ -1315,11 +1302,7 @@ func (s *Store) RepairCloudUpgrade(project string, apply bool) (CloudUpgradeRepa
 		report := baseReport
 		report.Class = UpgradeRepairClassBlocked
 		report.ReasonCode = UpgradeReasonBlockedLegacyMutationManual
-		report.Applied = appliedRepairs
 		switch {
-		case appliedRepairs:
-			report.Message = fmt.Sprintf("applied %d repairable payload(s); %d remain blocked: manual-action-required: %s (seq=%d entity=%s entity_key=%q op=%s)",
-				legacyReport.RepairableCount, legacyReport.BlockedCount, first.Message, first.Seq, first.Entity, first.EntityKey, first.Op)
 		case legacyReport.RepairableCount > 0:
 			report.Message = fmt.Sprintf("%d repairable payload(s) would apply; %d would remain blocked: manual-action-required: %s (seq=%d entity=%s entity_key=%q op=%s)",
 				legacyReport.RepairableCount, legacyReport.BlockedCount, first.Message, first.Seq, first.Entity, first.EntityKey, first.Op)
@@ -1521,15 +1504,15 @@ func (s *Store) planSessionDirectoryBackfill(project string) (cloudUpgradeSessio
 
 func projectScopedSessionWhere(project string) (string, []any) {
 	return `(
-			project = ?
+			LOWER(ifnull(project, '')) = ?
 			OR id IN (
 				SELECT session_id FROM observations
-				 WHERE ifnull(project, '') = ?
-				    OR (ifnull(project, '') = '' AND session_id IN (SELECT id FROM sessions WHERE project = ?))
+				 WHERE LOWER(ifnull(project, '')) = ?
+				    OR (ifnull(project, '') = '' AND session_id IN (SELECT id FROM sessions WHERE LOWER(ifnull(project, '')) = ?))
 				UNION
 				SELECT session_id FROM user_prompts
-				 WHERE ifnull(project, '') = ?
-				    OR (ifnull(project, '') = '' AND session_id IN (SELECT id FROM sessions WHERE project = ?))
+				 WHERE LOWER(ifnull(project, '')) = ?
+				    OR (ifnull(project, '') = '' AND session_id IN (SELECT id FROM sessions WHERE LOWER(ifnull(project, '')) = ?))
 			)
 		)`, []any{project, project, project, project, project}
 }
@@ -1589,7 +1572,7 @@ func (s *Store) applyCloudUpgradeRepairActions(project string, directoryPlan clo
 					continue
 				}
 				if _, err := s.execHook(tx,
-					`UPDATE sync_mutations SET payload = ? WHERE target_key = ? AND project = ? AND seq = ? AND acked_at IS NULL`,
+					`UPDATE sync_mutations SET payload = ? WHERE target_key = ? AND LOWER(ifnull(project, '')) = ? AND seq = ? AND acked_at IS NULL`,
 					eval.repairedPayload,
 					DefaultSyncTargetKey,
 					project,
@@ -1671,7 +1654,7 @@ func (s *Store) listPendingProjectMutationsTx(tx *sql.Tx, project string) ([]Syn
 	rows, err := s.queryItHook(tx, `
 		SELECT seq, target_key, entity, entity_key, op, payload, source, project, occurred_at, acked_at
 		FROM sync_mutations
-		WHERE target_key = ? AND project = ? AND acked_at IS NULL
+		WHERE target_key = ? AND LOWER(ifnull(project, '')) = ? AND acked_at IS NULL
 		ORDER BY seq ASC
 	`, DefaultSyncTargetKey, project)
 	if err != nil {
@@ -2119,7 +2102,7 @@ func (s *Store) projectSyncBackfillRequired(project string) (bool, error) {
 		SELECT EXISTS(
 			SELECT 1
 			FROM sessions sess
-			WHERE sess.project = ?
+			WHERE LOWER(ifnull(sess.project, '')) = ?
 			  AND NOT EXISTS (
 				SELECT 1 FROM sync_mutations sm
 				WHERE sm.target_key = ?
@@ -2132,8 +2115,8 @@ func (s *Store) projectSyncBackfillRequired(project string) (bool, error) {
 			FROM observations obs
 			LEFT JOIN sessions sess ON sess.id = obs.session_id
 			WHERE (
-				ifnull(obs.project, '') = ?
-				OR (ifnull(obs.project, '') = '' AND ifnull(sess.project, '') = ?)
+				LOWER(ifnull(obs.project, '')) = ?
+				OR (ifnull(obs.project, '') = '' AND LOWER(ifnull(sess.project, '')) = ?)
 			)
 			  AND obs.deleted_at IS NULL
 			  AND NOT EXISTS (
@@ -3887,7 +3870,7 @@ func (s *Store) ListPendingSyncMutations(targetKey string, limit int) ([]SyncMut
 	rows, err := s.queryItHook(s.db, `
 		SELECT sm.seq, sm.target_key, sm.entity, sm.entity_key, sm.op, sm.payload, sm.source, sm.project, sm.occurred_at, sm.acked_at
 		FROM sync_mutations sm
-		LEFT JOIN sync_enrolled_projects sep ON sm.project = sep.project
+		LEFT JOIN sync_enrolled_projects sep ON sm.project != '' AND LOWER(ifnull(sm.project, '')) = LOWER(ifnull(sep.project, ''))
 		WHERE sm.target_key = ? AND sm.acked_at IS NULL
 		  AND (sm.project = '' OR sep.project IS NOT NULL)
 		ORDER BY sm.seq ASC
@@ -3916,7 +3899,7 @@ func (s *Store) ListPendingSyncMutationsAfterSeq(targetKey string, afterSeq int6
 	rows, err := s.queryItHook(s.db, `
 		SELECT sm.seq, sm.target_key, sm.entity, sm.entity_key, sm.op, sm.payload, sm.source, sm.project, sm.occurred_at, sm.acked_at
 		FROM sync_mutations sm
-		LEFT JOIN sync_enrolled_projects sep ON sm.project = sep.project
+		LEFT JOIN sync_enrolled_projects sep ON sm.project != '' AND LOWER(ifnull(sm.project, '')) = LOWER(ifnull(sep.project, ''))
 		WHERE sm.target_key = ? AND sm.acked_at IS NULL
 		  AND sm.seq > ?
 		  AND (sm.project = '' OR sep.project IS NOT NULL)
@@ -3957,7 +3940,7 @@ func (s *Store) CountPendingNonEnrolledSyncMutations(targetKey string) ([]Pendin
 	rows, err := s.queryItHook(s.db, `
 		SELECT sm.project, COUNT(*)
 		FROM sync_mutations sm
-		LEFT JOIN sync_enrolled_projects sep ON sm.project = sep.project
+		LEFT JOIN sync_enrolled_projects sep ON sm.project != '' AND LOWER(ifnull(sm.project, '')) = LOWER(ifnull(sep.project, ''))
 		WHERE sm.target_key = ?
 		  AND sm.acked_at IS NULL
 		  AND sm.project != ''
@@ -3990,8 +3973,10 @@ func (s *Store) SkipAckNonEnrolledMutations(targetKey string) (int64, error) {
 		SET acked_at = datetime('now')
 		WHERE target_key = ?
 		  AND acked_at IS NULL
-		  AND project != ''
-		  AND project NOT IN (SELECT project FROM sync_enrolled_projects)`,
+		  AND trim(ifnull(project, '')) != ''
+		  AND LOWER(trim(ifnull(project, ''))) NOT IN (
+			  SELECT LOWER(trim(project)) FROM sync_enrolled_projects
+		  )`,
 		targetKey,
 	)
 	if err != nil {
@@ -5250,7 +5235,7 @@ func (s *Store) projectNeedsBackfill(project string) (bool, error) {
 	queries := []countQuery{
 		{
 			q: `SELECT COUNT(*) FROM sessions
-			    WHERE project = ?
+			    WHERE LOWER(ifnull(project, '')) = ?
 			      AND NOT EXISTS (
 			        SELECT 1 FROM sync_mutations sm
 			        WHERE sm.target_key = ? AND sm.entity = ? AND sm.entity_key = sessions.id AND sm.source = ?
@@ -5260,7 +5245,7 @@ func (s *Store) projectNeedsBackfill(project string) (bool, error) {
 		{
 			q: `SELECT COUNT(*) FROM observations o
 			    LEFT JOIN sessions s ON s.id = o.session_id
-			    WHERE (ifnull(o.project,'') = ? OR (ifnull(o.project,'') = '' AND ifnull(s.project,'') = ?))
+			    WHERE (LOWER(ifnull(o.project,'')) = ? OR (ifnull(o.project,'') = '' AND LOWER(ifnull(s.project,'')) = ?))
 			      AND o.deleted_at IS NULL
 			      AND NOT EXISTS (
 			        SELECT 1 FROM sync_mutations sm
@@ -5271,7 +5256,7 @@ func (s *Store) projectNeedsBackfill(project string) (bool, error) {
 		{
 			q: `SELECT COUNT(*) FROM user_prompts p
 			    LEFT JOIN sessions s ON s.id = p.session_id
-			    WHERE (ifnull(p.project,'') = ? OR (ifnull(p.project,'') = '' AND ifnull(s.project,'') = ?))
+			    WHERE (LOWER(ifnull(p.project,'')) = ? OR (ifnull(p.project,'') = '' AND LOWER(ifnull(s.project,'')) = ?))
 			      AND NOT EXISTS (
 			        SELECT 1 FROM sync_mutations sm
 			        WHERE sm.target_key = ? AND sm.entity = ? AND sm.entity_key = p.sync_id AND sm.source = ?
@@ -5295,7 +5280,7 @@ func (s *Store) projectNeedsBackfill(project string) (bool, error) {
 			    WHERE r.judgment_status NOT IN (?, ?)
 			      AND ifnull(r.marked_by_actor, '') != ''
 			      AND ifnull(r.marked_by_kind, '') != ''
-			      AND coalesce(nullif(src.project, ''), src_s.project, '') = ?
+			      AND LOWER(ifnull(coalesce(nullif(src.project, ''), src_s.project, ''), '')) = ?
 			      AND NOT EXISTS (
 			        SELECT 1 FROM sync_mutations sm
 			        WHERE sm.target_key = ? AND sm.entity = ? AND sm.entity_key = r.sync_id AND sm.source = ?
@@ -5359,7 +5344,7 @@ func (s *Store) backfillSessionSyncMutationsTx(tx *sql.Tx, project string) error
 	rows, err := s.queryItHook(tx, `
 		SELECT id, project, directory, started_at, ended_at, summary
 		FROM sessions
-		WHERE project = ?
+		WHERE LOWER(ifnull(project, '')) = ?
 		  AND NOT EXISTS (
 			SELECT 1
 			FROM sync_mutations sm
@@ -5411,8 +5396,8 @@ func (s *Store) backfillObservationSyncMutationsTx(tx *sql.Tx, project string) e
 		FROM observations o
 		LEFT JOIN sessions s ON s.id = o.session_id
 		WHERE (
-			ifnull(o.project, '') = ?
-			OR (ifnull(o.project, '') = '' AND ifnull(s.project, '') = ?)
+			LOWER(ifnull(o.project, '')) = ?
+			OR (ifnull(o.project, '') = '' AND LOWER(ifnull(s.project, '')) = ?)
 		)
 		  AND deleted_at IS NULL
 		  AND NOT EXISTS (
@@ -5474,8 +5459,8 @@ func (s *Store) backfillObservationSyncMutationsTx(tx *sql.Tx, project string) e
 		FROM observations o
 		LEFT JOIN sessions s ON s.id = o.session_id
 		WHERE (
-			ifnull(o.project, '') = ?
-			OR (ifnull(o.project, '') = '' AND ifnull(s.project, '') = ?)
+			LOWER(ifnull(o.project, '')) = ?
+			OR (ifnull(o.project, '') = '' AND LOWER(ifnull(s.project, '')) = ?)
 		)
 		  AND o.deleted_at IS NOT NULL
 		  AND NOT EXISTS (
@@ -5528,8 +5513,8 @@ func (s *Store) backfillPromptSyncMutationsTx(tx *sql.Tx, project string) error 
 		FROM user_prompts p
 		LEFT JOIN sessions s ON s.id = p.session_id
 		WHERE (
-			ifnull(p.project, '') = ?
-			OR (ifnull(p.project, '') = '' AND ifnull(s.project, '') = ?)
+			LOWER(ifnull(p.project, '')) = ?
+			OR (ifnull(p.project, '') = '' AND LOWER(ifnull(s.project, '')) = ?)
 		)
 		  AND NOT EXISTS (
 			SELECT 1
@@ -5575,8 +5560,8 @@ func (s *Store) backfillPromptSyncMutationsTx(tx *sql.Tx, project string) error 
 		FROM prompt_tombstones
 		LEFT JOIN sessions s ON s.id = prompt_tombstones.session_id
 		WHERE (
-			ifnull(prompt_tombstones.project, '') = ?
-			OR (ifnull(prompt_tombstones.project, '') = '' AND ifnull(s.project, '') = ?)
+			LOWER(ifnull(prompt_tombstones.project, '')) = ?
+			OR (ifnull(prompt_tombstones.project, '') = '' AND LOWER(ifnull(s.project, '')) = ?)
 		)
 		  AND NOT EXISTS (
 			SELECT 1
@@ -5656,7 +5641,7 @@ func (s *Store) backfillRelationSyncMutationsTx(tx *sql.Tx, project string) erro
 		WHERE r.judgment_status NOT IN (?, ?)
 		  AND ifnull(r.marked_by_actor, '') != ''
 		  AND ifnull(r.marked_by_kind, '') != ''
-		  AND coalesce(nullif(src.project, ''), src_s.project, '') = ?
+		  AND LOWER(ifnull(coalesce(nullif(src.project, ''), src_s.project, ''), '')) = ?
 		  AND NOT EXISTS (
 		    SELECT 1 FROM sync_mutations sm
 		    WHERE sm.target_key = ?

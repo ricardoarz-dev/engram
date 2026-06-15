@@ -109,7 +109,7 @@ func (s *Store) listPendingProjectMutationsTxLike(q rowQuerier, project string) 
 		WHERE target_key = ? AND acked_at IS NULL`
 	args := []any{DefaultSyncTargetKey}
 	if project != "" {
-		query += ` AND project = ?`
+		query += ` AND LOWER(ifnull(project, '')) = ?`
 		args = append(args, project)
 	}
 	query += ` ORDER BY seq ASC`

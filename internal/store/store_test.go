@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -2188,6 +2189,82 @@ func TestUpgradeRepairDryRunAndApply(t *testing.T) {
 		}
 	})
 
+	t.Run("mixed-case legacy project rows are diagnosed and repaired", func(t *testing.T) {
+		s := newTestStore(t)
+		if err := s.EnrollProject("mixedcase-upgrade"); err != nil {
+			t.Fatalf("enroll project: %v", err)
+		}
+		if _, err := s.execHook(s.db, `INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "mixedcase-empty", "MixedCase-Upgrade", ""); err != nil {
+			t.Fatalf("insert empty mixed-case session: %v", err)
+		}
+		if _, err := s.execHook(s.db, `INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "mixedcase-canonical", "MixedCase-Upgrade", "/tmp/mixedcase-upgrade"); err != nil {
+			t.Fatalf("insert canonical mixed-case session: %v", err)
+		}
+		if _, err := s.execHook(s.db,
+			`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			DefaultSyncTargetKey,
+			SyncEntitySession,
+			"mixedcase-empty",
+			SyncOpUpsert,
+			`{"id":"mixedcase-empty","project":"MixedCase-Upgrade"}`,
+			SyncSourceLocal,
+			"MixedCase-Upgrade",
+		); err != nil {
+			t.Fatalf("insert mixed-case legacy mutation: %v", err)
+		}
+
+		diagnosis, err := s.DiagnoseCloudUpgradeLegacyMutations("mixedcase-upgrade")
+		if err != nil {
+			t.Fatalf("diagnose mixed-case legacy rows: %v", err)
+		}
+		if diagnosis.RepairableCount != 1 || diagnosis.BlockedCount != 0 || diagnosis.SessionDirectoryBackfillPlanned != 1 {
+			t.Fatalf("expected mixed-case rows to be in upgrade scope, got %+v", diagnosis)
+		}
+
+		report, err := s.RepairCloudUpgrade("mixedcase-upgrade", true)
+		if err != nil {
+			t.Fatalf("repair mixed-case legacy rows: %v", err)
+		}
+		if report.Class != UpgradeRepairClassRepairable || !report.Applied || report.SessionDirectoryBackfillApplied != 1 {
+			t.Fatalf("expected applied mixed-case repair, got %+v", report)
+		}
+		if got := scalarString(t, s, `SELECT directory FROM sessions WHERE id = ?`, "mixedcase-empty"); got != "/tmp/mixedcase-upgrade" {
+			t.Fatalf("expected mixed-case session directory backfilled, got %q", got)
+		}
+		var repairedPayload string
+		if err := s.db.QueryRow(`SELECT payload FROM sync_mutations WHERE entity_key = ? AND LOWER(ifnull(project, '')) = ? AND acked_at IS NULL`, "mixedcase-empty", "mixedcase-upgrade").Scan(&repairedPayload); err != nil {
+			t.Fatalf("load mixed-case repaired payload: %v", err)
+		}
+		var repaired syncSessionPayload
+		if err := decodeSyncPayload([]byte(repairedPayload), &repaired); err != nil {
+			t.Fatalf("decode mixed-case repaired payload: %v", err)
+		}
+		if repaired.Directory != "/tmp/mixedcase-upgrade" {
+			t.Fatalf("expected mixed-case repaired payload directory, got %+v", repaired)
+		}
+	})
+
+	t.Run("mixed-case project rows are included in sync backfill repair", func(t *testing.T) {
+		s := newTestStore(t)
+		if err := s.EnrollProject("mixedcase-backfill"); err != nil {
+			t.Fatalf("enroll project: %v", err)
+		}
+		if _, err := s.execHook(s.db, `INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "mixedcase-backfill-s1", "MixedCase-Backfill", "/tmp/mixedcase-backfill"); err != nil {
+			t.Fatalf("insert mixed-case session: %v", err)
+		}
+
+		report, err := s.RepairCloudUpgrade("mixedcase-backfill", true)
+		if err != nil {
+			t.Fatalf("repair mixed-case backfill: %v", err)
+		}
+		if report.Class != UpgradeRepairClassRepairable || !report.Applied || report.PlannedAction != "backfill_sync_journal" {
+			t.Fatalf("expected mixed-case sync backfill repair, got %+v", report)
+		}
+		if got := scalarInt(t, s, `SELECT COUNT(*) FROM sync_mutations WHERE entity = ? AND entity_key = ? AND LOWER(ifnull(project, '')) = ?`, SyncEntitySession, "mixedcase-backfill-s1", "mixedcase-backfill"); got != 1 {
+			t.Fatalf("expected mixed-case session sync mutation backfilled, got %d", got)
+		}
+	})
+
 	t.Run("apply does not backfill session directory when later legacy diagnosis is blocked", func(t *testing.T) {
 		s := newTestStore(t)
 		if err := s.EnrollProject("dir-blocked"); err != nil {
@@ -2259,6 +2336,25 @@ func TestUpgradeRepairDryRunAndApply(t *testing.T) {
 		if err := s.EnrollProject("projectless-report"); err != nil {
 			t.Fatalf("enroll project: %v", err)
 		}
+		if _, err := s.execHook(s.db, `INSERT INTO sessions (id, project, directory) VALUES (?, ?, ?)`, "projectless-local-s1", "projectless-report", "/tmp/projectless-local"); err != nil {
+			t.Fatalf("insert local session: %v", err)
+		}
+		if _, err := s.execHook(s.db, `INSERT INTO observations (sync_id, session_id, type, title, content, project, scope) VALUES (?, ?, ?, ?, ?, ?, ?)`, "obs-projectless-repairable", "projectless-local-s1", "decision", "Authoritative", "content", "projectless-report", "project"); err != nil {
+			t.Fatalf("insert local observation: %v", err)
+		}
+		repairablePayload := `{"sync_id":"obs-projectless-repairable","session_id":"projectless-local-s1","type":"decision","content":"legacy payload missing title","scope":"project"}`
+		if _, err := s.execHook(s.db,
+			`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			DefaultSyncTargetKey,
+			SyncEntityObservation,
+			"obs-projectless-repairable",
+			SyncOpUpsert,
+			repairablePayload,
+			SyncSourceLocal,
+			"projectless-report",
+		); err != nil {
+			t.Fatalf("insert repairable project mutation: %v", err)
+		}
 		if _, err := s.execHook(s.db,
 			`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, '')`,
 			DefaultSyncTargetKey,
@@ -2275,7 +2371,7 @@ func TestUpgradeRepairDryRunAndApply(t *testing.T) {
 		if err != nil {
 			t.Fatalf("diagnose projectless mutations: %v", err)
 		}
-		if diagnosis.PendingProjectlessMutationCount != 1 || len(diagnosis.ProjectlessFindings) != 1 || diagnosis.BlockedCount != 0 || diagnosis.RepairableCount != 0 {
+		if diagnosis.PendingProjectlessMutationCount != 1 || len(diagnosis.ProjectlessFindings) != 1 || diagnosis.BlockedCount != 0 || diagnosis.RepairableCount != 1 {
 			t.Fatalf("expected separate projectless report only, got %+v", diagnosis)
 		}
 
@@ -2292,6 +2388,9 @@ func TestUpgradeRepairDryRunAndApply(t *testing.T) {
 			}
 			if got := scalarInt(t, s, `SELECT COUNT(*) FROM sync_mutations WHERE project = '' AND acked_at IS NULL`); got != 1 {
 				t.Fatalf("projectless mutation must remain pending for apply=%t, got %d", apply, got)
+			}
+			if got := scalarString(t, s, `SELECT payload FROM sync_mutations WHERE entity_key = ? AND acked_at IS NULL`, "obs-projectless-repairable"); got != repairablePayload {
+				t.Fatalf("repairable payload must not be mutated while projectless blocker exists for apply=%t, got %q", apply, got)
 			}
 		}
 	})
@@ -2546,12 +2645,10 @@ func TestUpgradeRepairDryRunAndApply(t *testing.T) {
 		}
 	})
 
-	// Regression test for GitHub issue #446: when both repairable and blocked
-	// mutations coexist, RepairCloudUpgrade(apply=true) must apply the
-	// repairable subset and return Applied:true with Class=Blocked (and the
-	// message must reference the actual blocker, not the low-seq repairable
-	// entry that happens to be first in Findings order).
-	t.Run("partial apply: repairable mutations applied even when a blocker is queued", func(t *testing.T) {
+	// When repairable and blocked mutations coexist, apply=true must not mutate a
+	// partial subset. It should still report the actual blocker, not the low-seq
+	// repairable entry that happens to be first in Findings order.
+	t.Run("blocked diagnosis prevents partial repair mutation", func(t *testing.T) {
 		s := newTestStore(t)
 		if err := s.CreateSession("partial-repair-s1", "partial-repair-proj", "/tmp/partial-repair"); err != nil {
 			t.Fatalf("create session: %v", err)
@@ -2661,30 +2758,28 @@ func TestUpgradeRepairDryRunAndApply(t *testing.T) {
 			t.Fatalf("pre-condition: expected Findings[0] to be repairable (lowest seq), but got blocker seq=%d", blockerSeq)
 		}
 
-		// === THE ACTUAL ASSERTION ===
-		// With apply=true, repairable mutations must be applied and the
-		// report must still surface the blocker clearly.
+		beforeRepairablePayload := scalarString(t, s, `SELECT payload FROM sync_mutations WHERE entity_key = ? AND acked_at IS NULL`, obsSyncID)
+
 		report, err := s.RepairCloudUpgrade("partial-repair-proj", true)
 		if err != nil {
 			t.Fatalf("repair with mixed repairable+blocker: %v", err)
 		}
 
-		// Applied MUST be true: at least the repairable mutation was applied.
-		if !report.Applied {
-			t.Fatalf("expected Applied=true (repairable subset was processed), got %+v", report)
+		if report.Applied {
+			t.Fatalf("expected Applied=false while blockers remain, got %+v", report)
 		}
-		// Class MUST be Blocked because the non-repairable mutation is still present.
 		if report.Class != UpgradeRepairClassBlocked {
 			t.Fatalf("expected Class=%q, got %q (full report: %+v)", UpgradeRepairClassBlocked, report.Class, report)
 		}
-		// The message must name the BLOCKER seq, not the repairable entry.
 		blockerSeqStr := fmt.Sprintf("seq=%d", blockerSeq)
 		if !strings.Contains(report.Message, blockerSeqStr) {
 			t.Fatalf("expected message to reference blocker seq (%s), got %q", blockerSeqStr, report.Message)
 		}
-		// The message must also include entity_key for debuggability.
 		if !strings.Contains(report.Message, blockerEntityKey) {
 			t.Fatalf("expected message to include entity_key=%q, got %q", blockerEntityKey, report.Message)
+		}
+		if got := scalarString(t, s, `SELECT payload FROM sync_mutations WHERE entity_key = ? AND acked_at IS NULL`, obsSyncID); got != beforeRepairablePayload {
+			t.Fatalf("repairable payload must not be partially mutated while blocker remains, before=%q after=%q", beforeRepairablePayload, got)
 		}
 	})
 }
@@ -5982,6 +6077,89 @@ func TestListPendingSyncMutationsIncludesProject(t *testing.T) {
 	}
 }
 
+func TestPendingSyncMutationsTreatLegacyProjectCaseAsEnrolled(t *testing.T) {
+	s := newTestStore(t)
+
+	if err := s.EnrollProject("legacy-proj"); err != nil {
+		t.Fatalf("enroll: %v", err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		DefaultSyncTargetKey,
+		SyncEntityObservation,
+		"mixed-case-legacy",
+		SyncOpUpsert,
+		`{}`,
+		SyncSourceLocal,
+		"Legacy-Proj",
+	); err != nil {
+		t.Fatalf("insert mixed-case legacy mutation: %v", err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, '')`,
+		DefaultSyncTargetKey,
+		SyncEntityObservation,
+		"projectless-legacy",
+		SyncOpUpsert,
+		`{}`,
+		SyncSourceLocal,
+	); err != nil {
+		t.Fatalf("insert projectless mutation: %v", err)
+	}
+
+	mutations, err := s.ListPendingSyncMutations(DefaultSyncTargetKey, 100)
+	if err != nil {
+		t.Fatalf("list pending: %v", err)
+	}
+	if !hasSyncMutationEntityKey(mutations, "mixed-case-legacy") {
+		t.Fatal("expected mixed-case legacy mutation to be visible for enrolled project")
+	}
+	if !hasSyncMutationEntityKey(mutations, "projectless-legacy") {
+		t.Fatal("expected projectless mutation to remain visible as projectless/manual")
+	}
+
+	afterSeqMutations, err := s.ListPendingSyncMutationsAfterSeq(DefaultSyncTargetKey, 0, 100)
+	if err != nil {
+		t.Fatalf("list pending after seq: %v", err)
+	}
+	if !hasSyncMutationEntityKey(afterSeqMutations, "mixed-case-legacy") {
+		t.Fatal("expected mixed-case legacy mutation to be visible after seq for enrolled project")
+	}
+	if !hasSyncMutationEntityKey(afterSeqMutations, "projectless-legacy") {
+		t.Fatal("expected projectless mutation to remain visible after seq as projectless/manual")
+	}
+
+	counts, err := s.CountPendingNonEnrolledSyncMutations(DefaultSyncTargetKey)
+	if err != nil {
+		t.Fatalf("count pending non-enrolled: %v", err)
+	}
+	for _, count := range counts {
+		if count.Project == "Legacy-Proj" {
+			t.Fatalf("mixed-case enrolled project should not be counted as non-enrolled: %#v", counts)
+		}
+		if count.Project == "" {
+			t.Fatalf("projectless mutation should not be counted as non-enrolled: %#v", counts)
+		}
+	}
+
+	projectlessCount, err := s.CountPendingProjectlessSyncMutations(DefaultSyncTargetKey)
+	if err != nil {
+		t.Fatalf("count projectless: %v", err)
+	}
+	if projectlessCount == 0 {
+		t.Fatal("expected projectless mutation to remain projectless")
+	}
+}
+
+func hasSyncMutationEntityKey(mutations []SyncMutation, entityKey string) bool {
+	for _, mutation := range mutations {
+		if mutation.EntityKey == entityKey {
+			return true
+		}
+	}
+	return false
+}
+
 func TestCountPendingNonEnrolledSyncMutations(t *testing.T) {
 	s := newTestStore(t)
 
@@ -6368,6 +6546,95 @@ func TestSkipAckPreservesEnrolledProjectMutations(t *testing.T) {
 	}
 	if len(mutations) == 0 {
 		t.Fatal("expected enrolled-project mutations to remain")
+	}
+}
+
+func TestSkipAckNonEnrolledMutationsNormalizesProjectForEnrollment(t *testing.T) {
+	tests := []struct {
+		name        string
+		enrolled    []string
+		projects    []string
+		wantSkipped int64
+		wantPending []string
+	}{
+		{
+			name:        "mixed-case enrolled project is not skipped",
+			enrolled:    []string{"legacy-proj"},
+			projects:    []string{"Legacy-Proj"},
+			wantSkipped: 0,
+			wantPending: []string{"Legacy-Proj"},
+		},
+		{
+			name:        "true non-enrolled project is skipped",
+			projects:    []string{"not-enrolled"},
+			wantSkipped: 1,
+		},
+		{
+			name:        "whitespace project remains projectless",
+			projects:    []string{"   "},
+			wantSkipped: 0,
+			wantPending: []string{"   "},
+		},
+		{
+			name:        "empty project remains projectless",
+			projects:    []string{""},
+			wantSkipped: 0,
+			wantPending: []string{""},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestStore(t)
+			for _, project := range tt.enrolled {
+				if err := s.EnrollProject(project); err != nil {
+					t.Fatalf("enroll project %q: %v", project, err)
+				}
+			}
+			for i, project := range tt.projects {
+				if _, err := s.execHook(s.db,
+					`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+					DefaultSyncTargetKey,
+					SyncEntitySession,
+					fmt.Sprintf("skip-normalized-%d", i),
+					SyncOpUpsert,
+					`{}`,
+					SyncSourceLocal,
+					project,
+				); err != nil {
+					t.Fatalf("insert mutation for project %q: %v", project, err)
+				}
+			}
+
+			skipped, err := s.SkipAckNonEnrolledMutations(DefaultSyncTargetKey)
+			if err != nil {
+				t.Fatalf("skip-ack: %v", err)
+			}
+			if skipped != tt.wantSkipped {
+				t.Fatalf("skipped = %d, want %d", skipped, tt.wantSkipped)
+			}
+
+			rows, err := s.queryItHook(s.db, `SELECT project FROM sync_mutations WHERE acked_at IS NULL ORDER BY seq ASC`)
+			if err != nil {
+				t.Fatalf("list pending mutation projects: %v", err)
+			}
+			defer rows.Close()
+
+			var pending []string
+			for rows.Next() {
+				var project string
+				if err := rows.Scan(&project); err != nil {
+					t.Fatalf("scan pending project: %v", err)
+				}
+				pending = append(pending, project)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("iterate pending projects: %v", err)
+			}
+			if !reflect.DeepEqual(pending, tt.wantPending) {
+				t.Fatalf("pending projects = %#v, want %#v", pending, tt.wantPending)
+			}
+		})
 	}
 }
 
@@ -7631,7 +7898,7 @@ func TestListDiagnosticSessionsScopesByProject(t *testing.T) {
 
 func TestListPendingProjectMutationsAndPayloadValidation(t *testing.T) {
 	s := newTestStore(t)
-	if _, err := s.db.Exec(`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, ?)`, DefaultSyncTargetKey, SyncEntityObservation, "obs-1", SyncOpUpsert, `{"sync_id":"obs-1"}`, SyncSourceLocal, "engram"); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project) VALUES (?, ?, ?, ?, ?, ?, ?)`, DefaultSyncTargetKey, SyncEntityObservation, "obs-1", SyncOpUpsert, `{"sync_id":"obs-1"}`, SyncSourceLocal, "Engram"); err != nil {
 		t.Fatalf("insert pending mutation: %v", err)
 	}
 	mutations, err := s.ListPendingProjectMutations("engram")
